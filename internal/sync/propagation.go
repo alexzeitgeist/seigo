@@ -244,8 +244,46 @@ func (run *propagationRun) propagateDestination(ctx context.Context, winner Obse
 	if err := run.service.repository.SavePropagation(ctx, key, winner, destination.ID, "succeeded", "", appliedAt, &outbound); err != nil {
 		return report, err
 	}
+	run.confirmWrite(ctx, access, outbound, destination.RemoteID, key)
 	report.Writes = 1
 	return report, nil
+}
+
+// confirmWrite reads a destination back after a write, so the stored playback
+// matches the server without waiting for a poll. When the server holds the
+// written state, an observation records it as the account's current state.
+// A later change on that account, including a change back, is then seen as a
+// new action. A failed read or a different state is left to the next scan.
+func (run *propagationRun) confirmWrite(ctx context.Context, access propagationAccess, outbound Observation, remoteItemID, key string) {
+	logger := logging.FromContext(ctx, run.service.logger)
+	refreshed, err := run.service.inventory.RefreshPlayback(ctx, inventory.PlaybackRefreshRequest{
+		ConnectionID: access.connection.ID, AccountRemoteID: access.account.RemoteID, RemoteItemID: remoteItemID,
+	})
+	if err != nil || !refreshed.Updated {
+		logger.Debug().Err(err).Str("reason", refreshed.Reason).Str("connection_id", access.connection.ID).Msg("written playback could not be read back")
+		return
+	}
+	if !playbackEqual(refreshed.Playback, outbound.Playback) {
+		logger.Warn().Str("connection_id", access.connection.ID).Str("provider", string(access.connection.Kind)).
+			Str("written", string(outbound.Playback.Status)).Str("read", string(refreshed.Playback.Status)).
+			Msg("server reports a different playback state than the one written")
+		return
+	}
+	// The confirmation must be newer than the outbound record it follows.
+	confirmedAt := run.service.now().UTC()
+	if !confirmedAt.After(outbound.ObservedAt) {
+		confirmedAt = outbound.ObservedAt.Add(time.Nanosecond)
+	}
+	fingerprint := id.Derive("outbound-confirmation", key)
+	confirmation := Observation{
+		ID: id.Derive("observation", fingerprint), PersonID: outbound.PersonID, CanonicalID: outbound.CanonicalID,
+		AccountItemID: outbound.AccountItemID, RemoteAccountID: outbound.RemoteAccountID, ProviderKind: outbound.ProviderKind,
+		EventKind: "observed", Playback: refreshed.Playback, ObservedAt: confirmedAt, ActionAt: confirmedAt,
+		TimeQuality: "observed", ExplicitAction: false, Provenance: "confirmed outbound write", Fingerprint: fingerprint,
+	}
+	if _, err := run.service.repository.RecordObservation(ctx, confirmation); err != nil {
+		logger.Warn().Err(err).Msg("record confirmed outbound write")
+	}
 }
 
 func propagationFailure(destination inventory.PlaybackItem, err error) ReconcileReport {

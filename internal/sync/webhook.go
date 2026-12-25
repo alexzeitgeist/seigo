@@ -7,7 +7,9 @@ import (
 	"github.com/nuxencs/seigo/internal/connections"
 )
 
-// WebhookEligible skips known accounts without initial sync. Unknown or ambiguous identities keep the normal fallback.
+// WebhookEligible skips known accounts without initial sync and items in
+// libraries that are not synchronized. Unknown or ambiguous identities keep
+// the normal fallback.
 func (service *Service) WebhookEligible(ctx context.Context, hint PlaybackRefreshHint) (bool, error) {
 	servers, err := service.connections.List(ctx)
 	if err != nil {
@@ -17,6 +19,15 @@ func (service *Service) WebhookEligible(ctx context.Context, hint PlaybackRefres
 	for _, server := range servers {
 		if server.ID != hint.ConnectionID {
 			continue
+		}
+		if hint.LibraryRemoteID != "" {
+			for _, library := range server.Libraries {
+				// The item is not in the inventory on purpose; looking for it would
+				// only end in a full scan that cannot find it either.
+				if library.RemoteID == hint.LibraryRemoteID && (!library.Enabled || !library.Supported) {
+					return false, nil
+				}
+			}
 		}
 		for _, account := range server.Accounts {
 			matches := hint.AccountRemoteID != "" && account.RemoteID == hint.AccountRemoteID

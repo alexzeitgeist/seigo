@@ -25,16 +25,18 @@ const (
 )
 
 type Plan struct {
-	ID                string     `json:"id"`
-	PersonID          string     `json:"person_id"`
-	PersonName        string     `json:"person_name,omitempty"`
-	BaselineAccountID string     `json:"baseline_account_id"`
-	BaselineName      string     `json:"baseline_name,omitempty"`
-	Status            PlanStatus `json:"status"`
-	CreatedAt         time.Time  `json:"created_at"`
-	AppliedAt         *time.Time `json:"applied_at,omitempty"`
-	MutationCount     int        `json:"mutation_count"`
-	Mutations         []Mutation `json:"mutations,omitempty"`
+	ID                string `json:"id"`
+	PersonID          string `json:"person_id"`
+	PersonName        string `json:"person_name,omitempty"`
+	BaselineAccountID string `json:"baseline_account_id"`
+	BaselineName      string `json:"baseline_name,omitempty"`
+	// Strategy is reported for a new preview. It is not stored with the plan.
+	Strategy      PreviewStrategy `json:"strategy,omitempty"`
+	Status        PlanStatus      `json:"status"`
+	CreatedAt     time.Time       `json:"created_at"`
+	AppliedAt     *time.Time      `json:"applied_at,omitempty"`
+	MutationCount int             `json:"mutation_count"`
+	Mutations     []Mutation      `json:"mutations,omitempty"`
 }
 
 type Mutation struct {
@@ -124,6 +126,8 @@ type PlaybackRefreshHint struct {
 	AccountRemoteID string
 	AccountName     string
 	RemoteItemID    string
+	// LibraryRemoteID names the item's library when the provider sends it.
+	LibraryRemoteID string
 }
 
 type View struct {

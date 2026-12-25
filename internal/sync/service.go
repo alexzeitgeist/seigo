@@ -21,6 +21,7 @@ var (
 	ErrBaselineInvalid = errors.New("baseline account is not mapped to this Person")
 	ErrPlanNotFound    = errors.New("sync plan not found")
 	ErrBusy            = errors.New("a synchronization operation is in progress")
+	ErrStrategyInvalid = errors.New("strategy must be baseline or merge")
 )
 
 type Repository interface {
@@ -60,6 +61,49 @@ type Service struct {
 	logger      zerolog.Logger
 	now         func() time.Time
 	operationMu stdsync.Mutex
+	fallbackMu  stdsync.Mutex
+	// fallbacks records when a webhook that could not be applied last caused a
+	// full reconciliation, keyed by the account or item it named.
+	fallbacks map[string]time.Time
+}
+
+// PreviewStrategy selects how an initial sync chooses the state to write.
+type PreviewStrategy string
+
+const (
+	// StrategyBaseline copies the baseline account's state to the other
+	// accounts, including "unwatched".
+	StrategyBaseline PreviewStrategy = "baseline"
+	// StrategyMerge never removes progress: an item watched on any account
+	// becomes watched everywhere, and otherwise the most recent resume
+	// position is copied if it is recent enough.
+	StrategyMerge PreviewStrategy = "merge"
+
+	// DefaultMergeResumeMaxAge is how old a resume position may be to be
+	// copied by a merge. Older positions stay where they are.
+	DefaultMergeResumeMaxAge = 30 * 24 * time.Hour
+)
+
+// PreviewOptions tune an initial sync preview. The zero value is the baseline strategy.
+type PreviewOptions struct {
+	Strategy PreviewStrategy
+	// ResumeMaxAge limits which resume positions a merge copies. Zero uses
+	// DefaultMergeResumeMaxAge; a negative value copies none.
+	ResumeMaxAge time.Duration
+}
+
+func (options PreviewOptions) normalized() (PreviewOptions, error) {
+	switch options.Strategy {
+	case "":
+		options.Strategy = StrategyBaseline
+	case StrategyBaseline, StrategyMerge:
+	default:
+		return options, ErrStrategyInvalid
+	}
+	if options.ResumeMaxAge == 0 {
+		options.ResumeMaxAge = DefaultMergeResumeMaxAge
+	}
+	return options, nil
 }
 
 func NewService(repository Repository, inventoryService *inventory.Service, connectionService *connections.Service, peopleService *people.Service, registry *providers.Registry, logger zerolog.Logger) *Service {
@@ -82,16 +126,30 @@ func (service *Service) RunIfIdle(operation func() error) error {
 }
 
 func (service *Service) Preview(ctx context.Context, personID, baselineAccountID string) (Plan, error) {
-	return service.preview(ctx, personID, baselineAccountID, true)
+	return service.preview(ctx, personID, baselineAccountID, PreviewOptions{}, true)
 }
 
 // PreviewSummary creates and persists an initial sync preview without loading
 // complete media details for every mutation. Use PlanMutations to read pages.
 func (service *Service) PreviewSummary(ctx context.Context, personID, baselineAccountID string) (Plan, error) {
-	return service.preview(ctx, personID, baselineAccountID, false)
+	return service.preview(ctx, personID, baselineAccountID, PreviewOptions{}, false)
 }
 
-func (service *Service) preview(ctx context.Context, personID, baselineAccountID string, loadDetails bool) (Plan, error) {
+// PreviewSummaryWith is PreviewSummary with an explicit strategy.
+func (service *Service) PreviewSummaryWith(ctx context.Context, personID, baselineAccountID string, options PreviewOptions) (Plan, error) {
+	return service.preview(ctx, personID, baselineAccountID, options, false)
+}
+
+// PreviewWith is Preview with an explicit strategy.
+func (service *Service) PreviewWith(ctx context.Context, personID, baselineAccountID string, options PreviewOptions) (Plan, error) {
+	return service.preview(ctx, personID, baselineAccountID, options, true)
+}
+
+func (service *Service) preview(ctx context.Context, personID, baselineAccountID string, options PreviewOptions, loadDetails bool) (Plan, error) {
+	options, err := options.normalized()
+	if err != nil {
+		return Plan{}, err
+	}
 	peopleList, err := service.people.List(ctx)
 	if err != nil {
 		return Plan{}, err
@@ -132,7 +190,7 @@ func (service *Service) preview(ctx context.Context, personID, baselineAccountID
 	}
 	plan := Plan{
 		ID: planID, PersonID: personID, PersonName: selected.Name, BaselineAccountID: baselineAccountID,
-		BaselineName: baselineName, Status: PlanPreview, CreatedAt: now, Mutations: []Mutation{},
+		BaselineName: baselineName, Strategy: options.Strategy, Status: PlanPreview, CreatedAt: now, Mutations: []Mutation{},
 	}
 	byCanonical := make(map[string][]*inventory.PlaybackItem)
 	observations := make([]Observation, 0, len(view.Items))
@@ -146,19 +204,22 @@ func (service *Service) preview(ctx context.Context, personID, baselineAccountID
 	}
 	for canonicalID, items := range byCanonical {
 		var baseline *inventory.PlaybackItem
-		for index := range items {
-			if items[index].RemoteAccountID == baselineAccountID &&
-				(items[index].MatchStatus == inventory.MatchAutomatic || items[index].MatchStatus == inventory.MatchManual) {
-				baseline = items[index]
-				break
+		if options.Strategy == StrategyMerge {
+			baseline = mergeSource(items, baselineAccountID, now, options.ResumeMaxAge)
+		} else {
+			for index := range items {
+				if items[index].RemoteAccountID == baselineAccountID && matched(items[index]) {
+					baseline = items[index]
+					break
+				}
 			}
 		}
 		if baseline == nil {
 			continue
 		}
 		for _, destination := range items {
-			if destination.RemoteAccountID == baselineAccountID || !receivingAccounts[destination.RemoteAccountID] ||
-				(destination.MatchStatus != inventory.MatchAutomatic && destination.MatchStatus != inventory.MatchManual) ||
+			if destination.ID == baseline.ID || !receivingAccounts[destination.RemoteAccountID] || !matched(destination) ||
+				(options.Strategy != StrategyMerge && destination.RemoteAccountID == baselineAccountID) ||
 				playbackEqual(baseline.Playback, destination.Playback) {
 				continue
 			}
@@ -351,6 +412,9 @@ func (run *propagationRun) applyMutation(ctx context.Context, plan Plan, mutatio
 	}
 	observation := outboundMutation(plan, mutation, appliedAt)
 	err = run.service.repository.SetMutationResult(ctx, mutation.ID, MutationSucceeded, "", appliedAt, &observation)
+	if err == nil {
+		run.confirmWrite(ctx, access, observation, mutation.Destination.RemoteID, mutation.IdempotencyKey)
+	}
 	return mutationApplyResult{err: err}
 }
 
@@ -376,6 +440,50 @@ func (service *Service) RecentActivity(ctx context.Context, limit int) (View, er
 		return View{Observations: []Observation{}, Conflicts: []Conflict{}}, nil
 	}
 	return service.repository.SyncActivity(ctx, limit)
+}
+
+func matched(item *inventory.PlaybackItem) bool {
+	return item.MatchStatus == inventory.MatchAutomatic || item.MatchStatus == inventory.MatchManual
+}
+
+// mergeSource picks the item whose state a merge writes to the other copies
+// of one media group, or nil when nothing should be written. A watched copy
+// wins, the most recently played one first. Without a watched copy the most
+// recently played resume position wins, unless it is older than maxAge or has
+// no play time: stale positions stay on the account that has them. The
+// preferred account breaks ties.
+func mergeSource(items []*inventory.PlaybackItem, preferredAccountID string, now time.Time, maxAge time.Duration) *inventory.PlaybackItem {
+	var source *inventory.PlaybackItem
+	newer := func(candidate *inventory.PlaybackItem) bool {
+		if source == nil {
+			return true
+		}
+		if !candidate.Playback.LastPlayedAt.Equal(source.Playback.LastPlayedAt) {
+			return candidate.Playback.LastPlayedAt.After(source.Playback.LastPlayedAt)
+		}
+		if candidate.Playback.PositionMS != source.Playback.PositionMS && candidate.Playback.Status == providers.PlaybackInProgress {
+			return candidate.Playback.PositionMS > source.Playback.PositionMS
+		}
+		return candidate.RemoteAccountID == preferredAccountID && source.RemoteAccountID != preferredAccountID
+	}
+	for _, status := range []providers.PlaybackStatus{providers.PlaybackWatched, providers.PlaybackInProgress} {
+		for _, item := range items {
+			if matched(item) && item.Playback.Status == status && newer(item) {
+				source = item
+			}
+		}
+		if source != nil {
+			break
+		}
+	}
+	if source == nil || source.Playback.Status == providers.PlaybackWatched {
+		return source
+	}
+	playedAt := source.Playback.LastPlayedAt
+	if maxAge < 0 || playedAt.IsZero() || now.Sub(playedAt) > maxAge {
+		return nil
+	}
+	return source
 }
 
 func playbackEqual(left, right providers.Playback) bool {

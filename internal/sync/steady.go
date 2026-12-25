@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nuxencs/seigo/internal/id"
@@ -14,6 +15,10 @@ import (
 
 const (
 	clockSkewWindow = 2 * time.Minute
+	// targetedFallbackInterval is how long a webhook for the same unknown
+	// account or item does not start another full reconciliation. The first
+	// one already looked for it; the scheduled reconciliation looks again.
+	targetedFallbackInterval = 6 * time.Hour
 )
 
 var ErrConflictNotFound = errors.New("playback conflict not found")
@@ -120,6 +125,7 @@ func (service *Service) ReconcileWebhooks(ctx context.Context, hints []PlaybackR
 	defer service.operationMu.Unlock()
 	logger := logging.FromContext(ctx, service.logger)
 	groupSet := make(map[inventory.PlaybackGroupKey]struct{}, len(hints))
+	skipped := ""
 	for _, hint := range hints {
 		result, err := service.inventory.RefreshPlayback(ctx, inventory.PlaybackRefreshRequest{
 			ConnectionID: hint.ConnectionID, AccountRemoteID: hint.AccountRemoteID,
@@ -129,6 +135,12 @@ func (service *Service) ReconcileWebhooks(ctx context.Context, hints []PlaybackR
 			return ReconcileReport{ScanMode: "targeted"}, err
 		}
 		if !result.Updated {
+			if !service.allowTargetedFallback(hint, result.Reason) {
+				logger.Info().Str("fallback_reason", result.Reason).
+					Str("connection_id", hint.ConnectionID).Str("provider", string(result.ProviderKind)).Msg("webhook refresh skipped: a recent inventory scan did not find its target")
+				skipped = result.Reason
+				continue
+			}
 			logger.Info().Str("scan_mode", "full").Str("fallback_reason", result.Reason).
 				Str("connection_id", hint.ConnectionID).Str("provider", string(result.ProviderKind)).Msg("webhook refresh fell back to inventory scan")
 			report, err := service.reconcile(ctx)
@@ -149,7 +161,7 @@ func (service *Service) ReconcileWebhooks(ctx context.Context, hints []PlaybackR
 		}
 	}
 	if len(groupSet) == 0 {
-		return ReconcileReport{ScanMode: "targeted"}, nil
+		return ReconcileReport{ScanMode: "targeted", FallbackReason: skipped}, nil
 	}
 	groups := make([]inventory.PlaybackGroupKey, 0, len(groupSet))
 	for group := range groupSet {
@@ -169,7 +181,47 @@ func (service *Service) ReconcileWebhooks(ctx context.Context, hints []PlaybackR
 	}
 	report, err := service.reconcileView(ctx, previous, view)
 	report.ScanMode = "targeted"
+	if report.FallbackReason == "" {
+		report.FallbackReason = skipped
+	}
 	return report, err
+}
+
+// allowTargetedFallback reports whether a webhook that could not be applied
+// to one item may start a full reconciliation. An item or account that a full
+// reconciliation just failed to find will not be found by the next one
+// either, for example an item in a library the server does not name in its
+// webhooks, so repeated events for it would rescan everything for nothing.
+func (service *Service) allowTargetedFallback(hint PlaybackRefreshHint, reason string) bool {
+	var key string
+	switch reason {
+	case "item_not_in_inventory", "provider_item_not_found":
+		key = "item\x00" + hint.ConnectionID + "\x00" + hint.RemoteItemID
+	case "account_not_found", "ambiguous_account":
+		key = "account\x00" + hint.ConnectionID + "\x00" + hint.AccountRemoteID + "\x00" + strings.ToLower(hint.AccountName)
+	default:
+		return true
+	}
+	now := service.now()
+	service.fallbackMu.Lock()
+	defer service.fallbackMu.Unlock()
+	if last, seen := service.fallbacks[key]; seen && now.Sub(last) < targetedFallbackInterval {
+		return false
+	}
+	if service.fallbacks == nil {
+		service.fallbacks = make(map[string]time.Time)
+	}
+	// The map only grows with distinct unknown targets; drop expired entries
+	// once it is large instead of on every call.
+	if len(service.fallbacks) >= 1024 {
+		for existing, last := range service.fallbacks {
+			if now.Sub(last) >= targetedFallbackInterval {
+				delete(service.fallbacks, existing)
+			}
+		}
+	}
+	service.fallbacks[key] = now
+	return true
 }
 
 func (service *Service) reconcileView(ctx context.Context, previous map[string]Observation, view inventory.PlaybackView) (ReconcileReport, error) {

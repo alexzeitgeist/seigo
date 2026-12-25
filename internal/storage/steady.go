@@ -149,7 +149,9 @@ func (store *Store) RecentOutboundMatch(ctx context.Context, accountItemID strin
 	query, args, err := store.builder.Select("COUNT(*)").From("playback_observations").Where(sq.Eq{
 		"account_item_id": accountItemID, "event_kind": "outbound", "playback_status": playback.Status,
 	}).Where(sq.Gt{"recorded_at_unix_nano": since.UnixNano()}).
-		Where("ABS(position_ms - ?) <= ?", playback.PositionMS, 1_000).ToSql()
+		// Only a resume position has to agree. A watched item reads back with
+		// the destination's own leftover position, not the one that was sent.
+		Where("(playback_status <> 'in_progress' OR ABS(position_ms - ?) <= ?)", playback.PositionMS, 1_000).ToSql()
 	if err != nil {
 		return false, fmt.Errorf("build outbound echo query: %w", err)
 	}

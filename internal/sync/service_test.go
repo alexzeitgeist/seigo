@@ -457,8 +457,9 @@ func testProviderSyncScenario(t *testing.T, kind providers.Kind) {
 	if adapter.writes.Load() != 1 {
 		t.Fatalf("provider writes = %d, want 1", adapter.writes.Load())
 	}
+	// Two previewed states, the outbound write, and its confirmation read.
 	view, err := syncService.View(ctx)
-	if err != nil || len(view.Observations) != 3 {
+	if err != nil || len(view.Observations) != 4 {
 		t.Fatalf("View() observations = %#v, %v", view.Observations, err)
 	}
 

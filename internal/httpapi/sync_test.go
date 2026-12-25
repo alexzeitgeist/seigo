@@ -137,8 +137,10 @@ func TestAppliedSyncPlanResponseOmitsMutations(t *testing.T) {
 	}
 }
 
-func TestSyncPreviewResponseOmitsMutations(t *testing.T) {
-	t.Parallel()
+// syncPreviewFixture links a baseline account whose movie is unwatched and a
+// destination account that has watched it.
+func syncPreviewFixture(t *testing.T) (http.Handler, string) {
+	t.Helper()
 	server, store, plan := syncPlanFixture(t, 0)
 	ctx := t.Context()
 	now := plan.CreatedAt
@@ -170,7 +172,14 @@ func TestSyncPreviewResponseOmitsMutations(t *testing.T) {
 	server.sync = syncdomain.NewService(store, inventory.NewService(store, nil, nil, nil, zerolog.Nop()), nil, people.NewService(store), nil, zerolog.Nop())
 	router := chi.NewRouter()
 	router.Post("/api/v1/people/{id}/sync-preview", server.previewInitialSync)
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/people/"+plan.PersonID+"/sync-preview", strings.NewReader(`{"baseline_account_id":"account"}`))
+	router.Get("/api/v1/sync-plans/{id}/mutations", server.getSyncPlanMutations)
+	return router, plan.PersonID
+}
+
+func TestSyncPreviewResponseOmitsMutations(t *testing.T) {
+	t.Parallel()
+	router, personID := syncPreviewFixture(t)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/people/"+personID+"/sync-preview", strings.NewReader(`{"baseline_account_id":"account"}`))
 	request.Header.Set("Content-Type", "application/json")
 	writer := httptest.NewRecorder()
 	router.ServeHTTP(writer, request)
@@ -180,6 +189,58 @@ func TestSyncPreviewResponseOmitsMutations(t *testing.T) {
 	}
 	if response.MutationCount != 1 || bytes.Contains(writer.Body.Bytes(), []byte(`"mutations"`)) {
 		t.Fatalf("preview summary = %s", writer.Body.String())
+	}
+}
+
+func TestSyncPreviewStrategyDecidesWhichAccountIsWritten(t *testing.T) {
+	t.Parallel()
+	router, personID := syncPreviewFixture(t)
+	preview := func(body string) (*httptest.ResponseRecorder, syncdomain.Plan) {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/people/"+personID+"/sync-preview", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		writer := httptest.NewRecorder()
+		router.ServeHTTP(writer, request)
+		var plan syncdomain.Plan
+		_ = json.Unmarshal(writer.Body.Bytes(), &plan)
+		return writer, plan
+	}
+	destinationOf := func(plan syncdomain.Plan) (string, providers.PlaybackStatus) {
+		t.Helper()
+		writer := httptest.NewRecorder()
+		router.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "/api/v1/sync-plans/"+plan.ID+"/mutations", nil))
+		var page syncdomain.MutationPage
+		if err := json.Unmarshal(writer.Body.Bytes(), &page); err != nil || len(page.Mutations) != 1 {
+			t.Fatalf("mutations = %s, %v", writer.Body.String(), err)
+		}
+		return page.Mutations[0].Destination.RemoteAccountID, page.Mutations[0].To.Status
+	}
+
+	// Copying the baseline marks the watched movie unwatched on the other account.
+	writer, plan := preview(`{"baseline_account_id":"account","strategy":"baseline"}`)
+	if writer.Code != http.StatusCreated || plan.Strategy != syncdomain.StrategyBaseline {
+		t.Fatalf("baseline preview = %d %s", writer.Code, writer.Body.String())
+	}
+	if account, status := destinationOf(plan); account != "destination-account" || status != providers.PlaybackUnwatched {
+		t.Fatalf("baseline writes %s to %s", status, account)
+	}
+	// A merge marks it watched on the baseline account instead.
+	writer, plan = preview(`{"baseline_account_id":"account","strategy":"merge","resume_max_age_days":30}`)
+	if writer.Code != http.StatusCreated || plan.Strategy != syncdomain.StrategyMerge || plan.MutationCount != 1 {
+		t.Fatalf("merge preview = %d %s", writer.Code, writer.Body.String())
+	}
+	if account, status := destinationOf(plan); account != "account" || status != providers.PlaybackWatched {
+		t.Fatalf("merge writes %s to %s", status, account)
+	}
+
+	for body, want := range map[string]int{
+		`{"baseline_account_id":"account","strategy":"newest"}`:                         http.StatusBadRequest,
+		`{"baseline_account_id":"account","strategy":"merge","resume_max_age_days":-1}`: http.StatusBadRequest,
+		`{"baseline_account_id":"missing","strategy":"merge"}`:                          http.StatusUnprocessableEntity,
+	} {
+		if writer, _ := preview(body); writer.Code != want {
+			t.Errorf("preview %s = %d, want %d", body, writer.Code, want)
+		}
 	}
 }
 

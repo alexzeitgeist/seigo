@@ -144,15 +144,32 @@ func (server *Server) getSyncPlan(writer http.ResponseWriter, request *http.Requ
 
 func (server *Server) previewInitialSync(writer http.ResponseWriter, request *http.Request) {
 	var input struct {
-		BaselineAccountID string `json:"baseline_account_id"`
+		BaselineAccountID string                     `json:"baseline_account_id"`
+		Strategy          syncdomain.PreviewStrategy `json:"strategy"`
+		// ResumeMaxAgeDays limits which resume positions a merge copies: omitted
+		// uses the default, 0 copies none.
+		ResumeMaxAgeDays *int `json:"resume_max_age_days"`
 	}
 	if err := readJSON(request, &input); err != nil {
 		writeProblem(writer, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	plan, err := server.sync.PreviewSummary(request.Context(), chi.URLParam(request, "id"), input.BaselineAccountID)
+	options := syncdomain.PreviewOptions{Strategy: input.Strategy}
+	if input.ResumeMaxAgeDays != nil {
+		if *input.ResumeMaxAgeDays < 0 || *input.ResumeMaxAgeDays > 36500 {
+			writeProblem(writer, http.StatusBadRequest, "invalid_request", "resume_max_age_days must be between 0 and 36500")
+			return
+		}
+		options.ResumeMaxAge = time.Duration(*input.ResumeMaxAgeDays) * 24 * time.Hour
+		if *input.ResumeMaxAgeDays == 0 {
+			options.ResumeMaxAge = -1
+		}
+	}
+	plan, err := server.sync.PreviewSummaryWith(request.Context(), chi.URLParam(request, "id"), input.BaselineAccountID, options)
 	if err != nil {
 		switch {
+		case errors.Is(err, syncdomain.ErrStrategyInvalid):
+			writeProblem(writer, http.StatusBadRequest, "strategy_invalid", err.Error())
 		case errors.Is(err, syncdomain.ErrPersonNotFound):
 			writeProblem(writer, http.StatusNotFound, "person_not_found", "The Person does not exist.")
 		case errors.Is(err, syncdomain.ErrBaselineInvalid):
