@@ -2,6 +2,7 @@ package automation
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -16,10 +17,14 @@ import (
 )
 
 type webhookEvent struct {
-	account  *syncdomain.PlaybackRefreshHint
-	request  reconcileRequest
+	account *syncdomain.PlaybackRefreshHint
+	request reconcileRequest
+	// progress marks an event sent while playback keeps running.
 	progress bool
 	ignored  bool
+	// deferred marks an event that names no playback change of one item, such
+	// as new media. It leads to one delayed full reconciliation.
+	deferred bool
 }
 
 type progressBatch struct {
@@ -27,6 +32,26 @@ type progressBatch struct {
 	first, last time.Time
 	timer       *time.Timer
 }
+
+// deferredBatch collects events that each ask for a full reconciliation.
+type deferredBatch struct {
+	request reconcileRequest
+	first   time.Time
+	timer   *time.Timer
+}
+
+const (
+	// deferredQuietPeriod is how long no further library event may arrive
+	// before the reconciliation runs. Servers announce new media one item at
+	// a time, and each server finishes its own library scan at a different
+	// moment.
+	deferredQuietPeriod = 2 * time.Minute
+	// deferredMaximumWait bounds the delay while events keep arriving.
+	deferredMaximumWait = 10 * time.Minute
+)
+
+// ignoredEventPrefixes are Emby event groups that never change playback state.
+var ignoredEventPrefixes = []string{"system.", "user.", "users.", "plugins.", "packages.", "devices.", "livetv.", "recordings.", "activitylog."}
 
 func parseWebhook(connectionID, contentType string, payload []byte) webhookEvent {
 	result := webhookEvent{request: reconcileRequest{trigger: TriggerWebhook, connectionID: connectionID, events: 1, fallbackReason: "invalid_payload"}}
@@ -62,8 +87,10 @@ func parseWebhook(connectionID, contentType string, payload []byte) webhookEvent
 		return result
 	}
 	var event struct {
-		SaveReason       string `json:"SaveReason"`
+		SaveReason string `json:"SaveReason"`
+		// Plex sends "event", Emby sends "Event"; JSON names are matched exactly.
 		Event            string `json:"event"`
+		EmbyEvent        string `json:"Event"`
 		NotificationType string `json:"NotificationType"`
 		UserID           string `json:"UserId"`
 		Username         string `json:"Username"`
@@ -81,6 +108,8 @@ func parseWebhook(connectionID, contentType string, payload []byte) webhookEvent
 			Season      int    `json:"parentIndex"`
 			Episode     int    `json:"index"`
 			Type        string `json:"type"`
+			// A number in current Plex versions; kept raw so a string also parses.
+			LibrarySectionID jsontext.Value `json:"librarySectionID"`
 		} `json:"Metadata"`
 		User struct {
 			ID   string `json:"Id"`
@@ -95,31 +124,69 @@ func parseWebhook(connectionID, contentType string, payload []byte) webhookEvent
 	if err := json.Unmarshal(jsonPayload, &event); err != nil {
 		return result
 	}
-	eventName := strings.ToLower(firstWebhookValue(event.Event, event.NotificationType))
+	eventName := strings.ToLower(firstWebhookValue(event.Event, event.EmbyEvent, event.NotificationType))
 	result.request.eventName = eventName
 	result.request.fallbackReason = "non_playback_event"
+	itemType := strings.ToLower(firstWebhookValue(event.Metadata.Type, event.ItemType, event.Item.Type))
+	libraryID := strings.Trim(string(event.Metadata.LibrarySectionID), `"`)
+	if libraryID == "null" {
+		libraryID = ""
+	}
+	for _, prefix := range ignoredEventPrefixes {
+		if strings.HasPrefix(eventName, prefix) {
+			result.ignored = true
+			return result
+		}
+	}
 	switch eventName {
-	case "media.rate", "admin.database.backup", "admin.database.corrupted", "device.new", "playbackreport", "authenticationfailure", "authenticationsuccess", "sessionstart", "sessionend":
+	case "media.rate", "admin.database.backup", "admin.database.corrupted", "device.new", "playbackreport", "authenticationfailure", "authenticationsuccess", "sessionstart", "sessionend",
+		// Emby: ratings and favorites are not playback state.
+		"item.rate", "item.markfavorite", "item.markunfavorite",
+		// Jellyfin webhook plugin: server, plugin and user administration.
+		"pendingrestart", "taskcompleted", "subtitledownloadfailure", "generic",
+		"plugininstallationcancelled", "plugininstallationfailed", "plugininstalled", "plugininstalling", "pluginuninstalled", "pluginupdated",
+		"usercreated", "userdeleted", "userlockedout", "userpasswordchanged", "userupdated":
 		result.ignored = true
 		return result
-	case "media.play", "media.resume", "media.progress", "playbackstart", "playbackstarted", "playback.started", "playbackprogress", "playback.progress":
+	case "media.play", "media.resume", "media.progress", "playbackstart", "playbackstarted", "playback.started", "playbackprogress", "playback.progress",
+		// Emby
+		"playback.start", "playback.unpause":
 		result.progress = true
-	case "media.pause", "media.stop", "media.scrobble", "media.unscrobble", "playbackstop", "playbackstopped", "playback.stopped", "playbackpause", "playback.paused", "markplayed", "markunplayed":
+	case "media.pause", "media.stop", "media.scrobble", "media.unscrobble", "playbackstop", "playbackstopped", "playback.stopped", "playbackpause", "playback.paused", "markplayed", "markunplayed",
+		// Emby
+		"playback.pause", "playback.stop", "item.markplayed", "item.markunplayed":
 	case "userdatasaved", "userdatachanged", "userdata.changed":
 		reason := strings.ToLower(event.SaveReason)
 		result.progress = reason == "playbackprogress" || reason == "playbackstart"
+	case "library.new", "library.on.deck", "library.deleted", "itemadded", "itemdeleted":
+		// Media was added or removed. No playback changed, but the inventory did.
+		switch itemType {
+		case "", "movie", "episode", "show", "series", "season":
+		default:
+			result.ignored = true
+			return result
+		}
+		result.deferred = true
+		result.request.fallbackReason = "library_event"
+		if libraryID != "" {
+			// Lets the caller drop events for libraries that are not synchronized.
+			result.account = &syncdomain.PlaybackRefreshHint{ConnectionID: connectionID, LibraryRemoteID: libraryID}
+		}
+		return result
 	default:
+		// An unknown event may concern playback, so it is not dropped.
+		result.deferred = true
 		return result
 	}
-	itemType := strings.ToLower(firstWebhookValue(event.Metadata.Type, event.ItemType, event.Item.Type))
 	if itemType != "" && itemType != "movie" && itemType != "episode" {
 		result.ignored = true
 		return result
 	}
 	hint := syncdomain.PlaybackRefreshHint{
 		ConnectionID: connectionID, AccountRemoteID: firstWebhookValue(event.UserID, event.User.ID),
-		AccountName:  firstWebhookValue(event.Account.Title, event.NotificationUser, event.Username, event.User.Name),
-		RemoteItemID: firstWebhookValue(event.Metadata.RatingKey, event.ItemID, event.Item.ID),
+		AccountName:     firstWebhookValue(event.Account.Title, event.NotificationUser, event.Username, event.User.Name),
+		RemoteItemID:    firstWebhookValue(event.Metadata.RatingKey, event.ItemID, event.Item.ID),
+		LibraryRemoteID: libraryID,
 	}
 	result.account = &hint
 	result.request.fallbackReason = "incomplete_hint"
@@ -191,8 +258,17 @@ func (service *Service) queueWebhook(event webhookEvent) {
 		return
 	}
 	request := event.request
+	if event.deferred {
+		service.queueDeferred(request)
+		return
+	}
 	if len(request.hints) != 1 {
 		service.trigger(request)
+		return
+	}
+	if event.progress && service.options.ProgressInterval < 0 {
+		// Playback is still running. The pause, stop or finish event that
+		// follows carries the position that matters.
 		return
 	}
 	key := request.hints[0]
@@ -218,14 +294,58 @@ func (service *Service) queueWebhook(event webhookEvent) {
 	if batch == nil {
 		batch = &progressBatch{request: request, first: now, last: now}
 		service.progress[key] = batch
-		batch.timer = time.AfterFunc(time.Minute, func() { service.flushProgress(key, batch) })
+		delay := time.Minute
+		if service.options.ProgressInterval > 0 {
+			delay = service.options.ProgressInterval
+		}
+		batch.timer = time.AfterFunc(delay, func() { service.flushProgress(key, batch) })
 	} else {
 		mergeRequests(&batch.request, request)
 		batch.last = now
-		deadline := batch.first.Add(progressDelay(batch))
-		batch.timer.Reset(max(0, deadline.Sub(now)))
+		// A fixed interval keeps its deadline; the adaptive default follows the cadence.
+		if service.options.ProgressInterval == 0 {
+			deadline := batch.first.Add(progressDelay(batch))
+			batch.timer.Reset(max(0, deadline.Sub(now)))
+		}
 	}
 	service.progressMu.Unlock()
+}
+
+// queueDeferred collects events that need a full reconciliation into one run
+// after the stream of events has been quiet for a moment.
+func (service *Service) queueDeferred(request reconcileRequest) {
+	now := service.now()
+	service.deferredMu.Lock()
+	defer service.deferredMu.Unlock()
+	if service.deferred == nil {
+		batch := &deferredBatch{request: request, first: now}
+		batch.timer = time.AfterFunc(service.deferredQuiet, func() { service.flushDeferred(batch) })
+		service.deferred = batch
+		return
+	}
+	batch := service.deferred
+	mergeRequests(&batch.request, request)
+	remaining := batch.first.Add(service.deferredMaximum).Sub(now)
+	batch.timer.Reset(max(0, min(service.deferredQuiet, remaining)))
+}
+
+func (service *Service) flushDeferred(batch *deferredBatch) {
+	service.deferredMu.Lock()
+	if service.deferred != batch {
+		service.deferredMu.Unlock()
+		return
+	}
+	service.deferred = nil
+	request := batch.request
+	elapsed := service.now().Sub(batch.first)
+	service.deferredMu.Unlock()
+	if service.runtimeContext().Err() != nil {
+		return
+	}
+	service.logger.Info().Str("event", request.eventName).Int("webhook_events", request.events).
+		Int64("batch_window_ms", elapsed.Milliseconds()).Str("reason", request.fallbackReason).
+		Msg("library webhooks batched")
+	service.trigger(request)
 }
 
 func (service *Service) flushProgress(key syncdomain.PlaybackRefreshHint, batch *progressBatch) {
@@ -253,9 +373,15 @@ func (service *Service) flushProgress(key syncdomain.PlaybackRefreshHint, batch 
 
 func (service *Service) cancelProgress() {
 	service.progressMu.Lock()
-	defer service.progressMu.Unlock()
 	for _, batch := range service.progress {
 		batch.timer.Stop()
 	}
 	clear(service.progress)
+	service.progressMu.Unlock()
+	service.deferredMu.Lock()
+	if service.deferred != nil {
+		service.deferred.timer.Stop()
+		service.deferred = nil
+	}
+	service.deferredMu.Unlock()
 }

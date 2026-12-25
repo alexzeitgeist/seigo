@@ -28,7 +28,19 @@ type Config struct {
 	SecretKeyFile   string
 	LogLevel        zerolog.Level
 	AuthEnvironment *auth.LoginConfig
+	// ProgressInterval is how long playback progress webhooks for one item are
+	// collected before it is refreshed: zero adapts to the event cadence, a
+	// negative value ignores progress events.
+	ProgressInterval time.Duration
+	// RunRetention is how long finished runs stay in the history; zero keeps them.
+	RunRetention time.Duration
 }
+
+const (
+	minimumProgressInterval = 30 * time.Second
+	maximumProgressInterval = time.Hour
+	minimumRunRetention     = 24 * time.Hour
+)
 
 func Load() (Config, error) {
 	databaseURL, _, err := lookupValue("SEIGO_DATABASE_URL")
@@ -73,6 +85,32 @@ func Load() (Config, error) {
 		config.CookieSecure = secure
 	}
 
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("SEIGO_PROGRESS_INTERVAL"))); raw != "" {
+		if raw == "off" {
+			config.ProgressInterval = -1
+		} else {
+			interval, err := time.ParseDuration(raw)
+			if err != nil {
+				return Config{}, fmt.Errorf("parse SEIGO_PROGRESS_INTERVAL: %w", err)
+			}
+			if interval < minimumProgressInterval || interval > maximumProgressInterval {
+				return Config{}, fmt.Errorf("SEIGO_PROGRESS_INTERVAL must be off or between %s and %s", minimumProgressInterval, maximumProgressInterval)
+			}
+			config.ProgressInterval = interval
+		}
+	}
+
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("SEIGO_RUN_RETENTION"))); raw != "" {
+		retention, err := parseDays(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("parse SEIGO_RUN_RETENTION: %w", err)
+		}
+		if retention < minimumRunRetention {
+			return Config{}, fmt.Errorf("SEIGO_RUN_RETENTION must be at least %s", minimumRunRetention)
+		}
+		config.RunRetention = retention
+	}
+
 	if !strings.HasPrefix(config.DatabaseURL, "sqlite://") &&
 		!strings.HasPrefix(config.DatabaseURL, "postgres://") &&
 		!strings.HasPrefix(config.DatabaseURL, "postgresql://") {
@@ -85,6 +123,18 @@ func Load() (Config, error) {
 	}
 	config.AuthEnvironment = authentication
 	return config, nil
+}
+
+// parseDays parses a Go duration, or a whole number of days written as "90d".
+func parseDays(raw string) (time.Duration, error) {
+	if days, found := strings.CutSuffix(raw, "d"); found {
+		count, err := strconv.Atoi(days)
+		if err != nil || count < 0 {
+			return 0, fmt.Errorf("invalid number of days %q", raw)
+		}
+		return time.Duration(count) * 24 * time.Hour, nil
+	}
+	return time.ParseDuration(raw)
 }
 
 func loadAuthentication() (*auth.LoginConfig, error) {

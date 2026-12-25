@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 )
@@ -110,5 +111,37 @@ func TestClientSecretFileAloneSelectsEnvironmentConfiguration(t *testing.T) {
 	t.Setenv("SEIGO_OIDC_CLIENT_SECRET_FILE", path)
 	if _, err := Load(); err == nil {
 		t.Fatal("a secret file without the remaining OIDC variables must fail instead of being ignored")
+	}
+}
+
+func TestLoadParsesProgressInterval(t *testing.T) {
+	for raw, want := range map[string]time.Duration{"": 0, "10m": 10 * time.Minute, "OFF": -1, " 30s ": 30 * time.Second} {
+		t.Setenv("SEIGO_PROGRESS_INTERVAL", raw)
+		loaded, err := Load()
+		if err != nil || loaded.ProgressInterval != want {
+			t.Errorf("SEIGO_PROGRESS_INTERVAL=%q: %s, %v; want %s", raw, loaded.ProgressInterval, err, want)
+		}
+	}
+	for _, raw := range []string{"5s", "2h", "often"} {
+		t.Setenv("SEIGO_PROGRESS_INTERVAL", raw)
+		if _, err := Load(); err == nil {
+			t.Errorf("SEIGO_PROGRESS_INTERVAL=%q was accepted", raw)
+		}
+	}
+}
+
+func TestLoadParsesRunRetention(t *testing.T) {
+	for raw, want := range map[string]time.Duration{"": 0, "90d": 90 * 24 * time.Hour, "36h": 36 * time.Hour} {
+		t.Setenv("SEIGO_RUN_RETENTION", raw)
+		loaded, err := Load()
+		if err != nil || loaded.RunRetention != want {
+			t.Errorf("SEIGO_RUN_RETENTION=%q: %s, %v; want %s", raw, loaded.RunRetention, err, want)
+		}
+	}
+	for _, raw := range []string{"1h", "0d", "-3d", "forever"} {
+		t.Setenv("SEIGO_RUN_RETENTION", raw)
+		if _, err := Load(); err == nil {
+			t.Errorf("SEIGO_RUN_RETENTION=%q was accepted", raw)
+		}
 	}
 }

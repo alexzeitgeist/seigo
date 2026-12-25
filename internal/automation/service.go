@@ -66,18 +66,28 @@ type reconcileRequest struct {
 	events         int
 }
 
+// runPruner is implemented by repositories that can drop old run history.
+type runPruner interface {
+	PruneAutomationRuns(context.Context, time.Time) (int64, error)
+}
+
 type Service struct {
 	repository       Repository
 	reconciler       Reconciler
 	connections      *connections.Service
 	secrets          *secrets.Manager
 	logger           zerolog.Logger
+	options          Options
 	now              func() time.Time
 	runGate          chan struct{}
 	pendingMu        sync.Mutex
 	pendingRequest   *reconcileRequest
 	progressMu       sync.Mutex
 	progress         map[syncdomain.PlaybackRefreshHint]*progressBatch
+	deferredMu       sync.Mutex
+	deferred         *deferredBatch
+	deferredQuiet    time.Duration
+	deferredMaximum  time.Duration
 	settingsChanged  chan struct{}
 	startOnce        sync.Once
 	lifecycleMu      sync.RWMutex
@@ -99,8 +109,14 @@ func NewService(
 	return &Service{
 		repository: repository, reconciler: reconciler, connections: connectionService, secrets: secretManager,
 		logger: logger, now: time.Now, runGate: make(chan struct{}, 1), settingsChanged: make(chan struct{}, 1),
+		deferredQuiet: deferredQuietPeriod, deferredMaximum: deferredMaximumWait,
 		notificationHTTP: &http.Client{Timeout: 10 * time.Second},
 	}
+}
+
+// Configure sets the options. Call it before Start.
+func (service *Service) Configure(options Options) {
+	service.options = options
 }
 
 func (service *Service) Start(ctx context.Context) error {
@@ -304,7 +320,7 @@ func (service *Service) AcceptWebhook(ctx context.Context, connectionID, candida
 			return err
 		}
 		if !eligible {
-			service.logger.Debug().Str("connection_id", connectionID).Str("event", event.request.eventName).Msg("provider webhook ignored: account has no active sync setup")
+			service.logger.Debug().Str("connection_id", connectionID).Str("event", event.request.eventName).Msg("provider webhook ignored: account or library is not synchronized")
 			return nil
 		}
 	}
@@ -483,8 +499,27 @@ func (service *Service) runAcquired(ctx context.Context, request reconcileReques
 			return run, err
 		}
 	}
-	service.updateRetry(reconcileErr != nil || report.Failed > 0 || notificationErr != nil)
+	service.updateRetry(reconcileErr != nil || report.Failed > 0 || notificationErr != nil, report.ScanMode != "targeted")
+	if request.trigger == TriggerReconcile && reconcileErr == nil {
+		service.pruneRuns(ctx)
+	}
 	return run, reconcileErr
+}
+
+// pruneRuns drops run history older than the configured retention.
+func (service *Service) pruneRuns(ctx context.Context) {
+	pruner, ok := service.repository.(runPruner)
+	if !ok || service.options.RunRetention <= 0 {
+		return
+	}
+	removed, err := pruner.PruneAutomationRuns(ctx, service.now().UTC().Add(-service.options.RunRetention))
+	if err != nil {
+		service.logger.Warn().Err(err).Msg("prune run history")
+		return
+	}
+	if removed > 0 {
+		service.logger.Info().Int64("runs", removed).Msg("run history pruned")
+	}
 }
 
 func (service *Service) refreshConnections(ctx context.Context) []inventory.ScanIssue {
@@ -507,24 +542,33 @@ func (service *Service) refreshConnections(ctx context.Context) []inventory.Scan
 	return issues
 }
 
-func (service *Service) updateRetry(failed bool) {
+// retryDelays is the wait before each retry in a streak of failed checks.
+var retryDelays = []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute, 30 * time.Minute, time.Hour}
+
+// updateRetry schedules a full check after a failed run. complete reports
+// whether the run checked every server: only such a run ends a failure streak,
+// because a refresh of one item says nothing about a server that failed
+// before. The streak advances once per scheduled retry, so runs that fail
+// while a retry is already waiting do not lengthen the wait.
+func (service *Service) updateRetry(failed, complete bool) {
 	service.retryMu.Lock()
 	if !failed {
-		service.failureCount = 0
+		if complete {
+			service.failureCount = 0
+		}
 		service.retryMu.Unlock()
 		return
 	}
-	service.failureCount++
 	if service.retryScheduled {
 		service.retryMu.Unlock()
 		return
 	}
+	service.failureCount++
 	service.retryScheduled = true
 	attempt := service.failureCount
 	service.retryMu.Unlock()
 
-	delays := []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute, 30 * time.Minute}
-	delay := delays[min(attempt-1, len(delays)-1)]
+	delay := retryDelays[min(attempt-1, len(retryDelays)-1)]
 	ctx := service.runtimeContext()
 	go func() {
 		timer := time.NewTimer(delay)
@@ -621,7 +665,12 @@ func (service *Service) status(settings Settings, runs []Run) Status {
 	}
 	latest := runs[0]
 	lastCheck := latest.StartedAt
-	nextCheck := latest.StartedAt.Add(settings.PollInterval)
+	// The next scheduled check is the poll, or the full check when polling is off.
+	checkInterval := settings.PollInterval
+	if checkInterval <= 0 {
+		checkInterval = settings.ReconcileInterval
+	}
+	nextCheck := latest.StartedAt.Add(checkInterval)
 	status.LastCheckAt = &lastCheck
 	status.NextCheckAt = &nextCheck
 	status.Failed = latest.Failed
@@ -641,7 +690,7 @@ func (service *Service) status(settings Settings, runs []Run) Status {
 	case latest.Conflicts > 0:
 		status.State, status.Message = "attention", "Some items need a decision. Automatic sync continues for other items."
 	default:
-		staleAfter := max(3*settings.PollInterval, 2*time.Minute)
+		staleAfter := max(3*checkInterval, 2*time.Minute)
 		if service.now().UTC().Sub(latest.StartedAt) > staleAfter {
 			status.State, status.Message = "degraded", "Automatic checks are late."
 		} else {
@@ -695,7 +744,9 @@ func (service *Service) schedule(ctx context.Context) {
 		service.logger.Error().Err(err).Msg("load automation settings")
 		return
 	}
-	pollTimer := time.NewTimer(settings.PollInterval)
+	// A timer armed for an hour is stopped again right away when polling is off.
+	pollTimer := time.NewTimer(time.Hour)
+	resetTimer(pollTimer, settings.PollInterval)
 	reconcileTimer := time.NewTimer(settings.ReconcileInterval)
 	defer pollTimer.Stop()
 	defer reconcileTimer.Stop()
@@ -713,7 +764,7 @@ func (service *Service) schedule(ctx context.Context) {
 			resetTimer(reconcileTimer, settings.ReconcileInterval)
 		case <-pollTimer.C:
 			service.Trigger(TriggerPoll)
-			pollTimer.Reset(settings.PollInterval)
+			resetTimer(pollTimer, settings.PollInterval)
 		case <-reconcileTimer.C:
 			service.Trigger(TriggerReconcile)
 			reconcileTimer.Reset(settings.ReconcileInterval)
@@ -731,6 +782,7 @@ func (service *Service) runtimeContext() context.Context {
 	return ctx
 }
 
+// resetTimer restarts the timer, or leaves it stopped when duration is not positive.
 func resetTimer(timer *time.Timer, duration time.Duration) {
 	if !timer.Stop() {
 		select {
@@ -738,7 +790,9 @@ func resetTimer(timer *time.Timer, duration time.Duration) {
 		default:
 		}
 	}
-	timer.Reset(duration)
+	if duration > 0 {
+		timer.Reset(duration)
+	}
 }
 
 func webhookPurpose(connectionID string) string {

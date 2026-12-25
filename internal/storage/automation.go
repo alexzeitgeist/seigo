@@ -94,6 +94,22 @@ func (store *Store) CompleteAutomationRun(ctx context.Context, run automation.Ru
 	return nil
 }
 
+// PruneAutomationRuns deletes finished runs that started before the cutoff.
+func (store *Store) PruneAutomationRuns(ctx context.Context, before time.Time) (int64, error) {
+	query, args, err := store.builder.Delete("sync_runs").
+		Where(sq.Lt{"started_at_unix": before.Unix()}).
+		Where(sq.NotEq{"state": "running"}).ToSql()
+	if err != nil {
+		return 0, fmt.Errorf("build run history cleanup: %w", err)
+	}
+	result, err := store.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("delete old runs: %w", err)
+	}
+	removed, _ := result.RowsAffected()
+	return removed, nil
+}
+
 func (store *Store) ListAutomationRuns(ctx context.Context, limit int) ([]automation.Run, error) {
 	builder := store.automationRunSelect().OrderBy("started_at_unix DESC", "id DESC").Limit(uint64(limit))
 	return store.listAutomationRuns(ctx, builder)

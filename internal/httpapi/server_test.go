@@ -719,7 +719,11 @@ func TestAutomationSettingsAndWebhookFlow(t *testing.T) {
 		t.Fatalf("invalid webhook status = %d", unauthorized.StatusCode)
 	}
 	_ = unauthorized.Body.Close()
-	accepted := sendJSON(t, server.Client(), http.MethodPost, server.URL+webhook.Path, map[string]string{"event": "play"}, nil)
+	// A playback event is handled right away; other events are collected first.
+	accepted := sendJSON(t, server.Client(), http.MethodPost, server.URL+webhook.Path, map[string]any{
+		"event": "media.scrobble", "Account": map[string]string{"title": "Example"},
+		"Metadata": map[string]string{"ratingKey": "1", "type": "movie"},
+	}, nil)
 	if accepted.StatusCode != http.StatusAccepted {
 		t.Fatalf("valid webhook status = %d", accepted.StatusCode)
 	}

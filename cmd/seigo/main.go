@@ -79,6 +79,10 @@ func run(logger zerolog.Logger, applicationConfig config.Config, arguments ...st
 	inventoryService := inventory.NewService(store, connectionService, peopleService, providerRegistry, logger)
 	syncService := syncdomain.NewService(store, inventoryService, connectionService, peopleService, providerRegistry, logger)
 	automationService := automation.NewService(store, syncService, connectionService, secretManager, logger)
+	automationService.Configure(automation.Options{
+		ProgressInterval: applicationConfig.ProgressInterval,
+		RunRetention:     applicationConfig.RunRetention,
+	})
 	if err := automationService.Start(ctx); err != nil {
 		return err
 	}

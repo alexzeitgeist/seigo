@@ -12,7 +12,23 @@ const (
 	DefaultReconcileInterval = 24 * time.Hour
 	MinimumReconcileInterval = 15 * time.Minute
 	MaximumReconcileInterval = 7 * 24 * time.Hour
+	// PollDisabled turns the playback poll off. Webhooks then carry playback
+	// changes and the full reconciliation catches what they miss.
+	PollDisabled = time.Duration(0)
 )
+
+// Options tune how the service turns events into synchronization runs. The
+// zero value keeps the default behavior.
+type Options struct {
+	// ProgressInterval is how long playback progress events for one item are
+	// collected before the item is refreshed. Zero adapts to the event cadence
+	// (about a minute). A negative value ignores progress events; the item is
+	// then refreshed when playback pauses, stops or finishes.
+	ProgressInterval time.Duration
+	// RunRetention is how long finished runs stay in the run history. Zero
+	// keeps them forever.
+	RunRetention time.Duration
+}
 
 var (
 	ErrRunInProgress  = errors.New("a synchronization run is already in progress")
@@ -51,8 +67,8 @@ func (settings Settings) Response() SettingsResponse {
 }
 
 func ValidateSettings(settings Settings) error {
-	if settings.PollInterval < MinimumPollInterval || settings.PollInterval > MaximumPollInterval {
-		return errors.New("poll interval must be between 30 minutes and 24 hours")
+	if settings.PollInterval != PollDisabled && (settings.PollInterval < MinimumPollInterval || settings.PollInterval > MaximumPollInterval) {
+		return errors.New("poll interval must be 0 (off) or between 30 minutes and 24 hours")
 	}
 	if settings.ReconcileInterval < MinimumReconcileInterval || settings.ReconcileInterval > MaximumReconcileInterval {
 		return errors.New("reconciliation interval must be between 15 minutes and 7 days")
