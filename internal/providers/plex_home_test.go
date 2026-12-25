@@ -192,7 +192,7 @@ func TestPlexAccountSeesOnlyItsSharedLibraries(t *testing.T) {
 		"token-robin": {"1"},
 		"token-sam":   {"2"},
 	} {
-		libraries, err := adapter.AccessibleLibraries(t.Context(), Endpoint{BaseURL: fixture.server.URL, Token: token})
+		libraries, err := adapter.AccessibleLibraries(t.Context(), Endpoint{BaseURL: fixture.server.URL, Token: token}, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -243,5 +243,41 @@ func TestWatchedDateUsesEachServersFormat(t *testing.T) {
 		if err != nil || received != want {
 			t.Errorf("%s DatePlayed = %q (%v), want %q", kind, received, err, want)
 		}
+	}
+}
+
+func TestMediaBrowserUserSeesOnlyThePoliciesLibraries(t *testing.T) {
+	// Jellyfin names a library by the GUID the policy uses; Emby has a numeric library ID next to it.
+	for kind, folders := range map[Kind]string{
+		Jellyfin: `[{"Name":"Movies","ItemId":"a1a1a1a1b2b2c3c3d4d4e5e5e5e5e5e5"},{"Name":"Kids","ItemId":"0f0f0f0fa1a1b2b2c3c3d4d4d4d4d4d4"},{"Name":"Shows","ItemId":"5e5e5e5ef6f6a7a7b8b8c9c9c9c9c9c9"}]`,
+		Emby:     `[{"Name":"Movies","ItemId":"3","Guid":"a1a1a1a1b2b2c3c3d4d4e5e5e5e5e5e5"},{"Name":"Kids","ItemId":"13","Guid":"0f0f0f0fa1a1b2b2c3c3d4d4d4d4d4d4"},{"Name":"Shows","ItemId":"5","Guid":"5e5e5e5ef6f6a7a7b8b8c9c9c9c9c9c9"}]`,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			switch request.URL.Path {
+			case "/Users/admin":
+				_, _ = writer.Write([]byte(`{"Id":"admin","Policy":{"EnableAllFolders":true,"EnabledFolders":[]}}`))
+			case "/Users/child":
+				_, _ = writer.Write([]byte(`{"Id":"child","Policy":{"EnableAllFolders":false,"EnabledFolders":["0F0F0F0F-A1A1-B2B2-C3C3-D4D4D4D4D4D4","5e5e5e5ef6f6a7a7b8b8c9c9c9c9c9c9","00000000000000000000000000000000"]}}`))
+			case "/Library/VirtualFolders":
+				_, _ = writer.Write([]byte(folders))
+			default:
+				http.NotFound(writer, request)
+			}
+		}))
+		adapter := NewMediaBrowserAdapter(kind, server.Client())
+		endpoint := Endpoint{BaseURL: server.URL, Token: "key"}
+		all, err := adapter.AccessibleLibraries(t.Context(), endpoint, "admin")
+		if err != nil || all != nil {
+			t.Errorf("%s administrator libraries = %v, %v; want nil for no restriction", kind, all, err)
+		}
+		limited, err := adapter.AccessibleLibraries(t.Context(), endpoint, "child")
+		want := map[Kind][]string{Jellyfin: {"0f0f0f0fa1a1b2b2c3c3d4d4d4d4d4d4", "5e5e5e5ef6f6a7a7b8b8c9c9c9c9c9c9"}, Emby: {"13", "5"}}[kind]
+		if err != nil || len(limited) != 2 || limited[0] != want[0] || limited[1] != want[1] {
+			t.Errorf("%s child libraries = %v, %v; want %v", kind, limited, err, want)
+		}
+		if _, err := adapter.AccessibleLibraries(t.Context(), endpoint, "missing"); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s unknown user error = %v, want ErrNotFound", kind, err)
+		}
+		server.Close()
 	}
 }

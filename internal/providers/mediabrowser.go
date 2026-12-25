@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -90,6 +91,54 @@ func (adapter *MediaBrowserAdapter) DiscoverLibraries(ctx context.Context, endpo
 	}
 	sort.Slice(libraries, func(left, right int) bool { return libraries[left].Name < libraries[right].Name })
 	return libraries, nil
+}
+
+// AccessibleLibraries lists the libraries the user's policy enables, or nil
+// when the user may use all of them. The administrator key reads items of any
+// library for any user, but the servers refuse to write user data in a library
+// the user cannot open, so such a library must not be synchronized for that
+// user. The policy is used instead of the user's views because display
+// settings can hide or group libraries there without changing access.
+func (adapter *MediaBrowserAdapter) AccessibleLibraries(ctx context.Context, endpoint Endpoint, accountRemoteID string) ([]string, error) {
+	var user struct {
+		Policy struct {
+			EnableAllFolders bool     `json:"EnableAllFolders"`
+			EnabledFolders   []string `json:"EnabledFolders"`
+		} `json:"Policy"`
+	}
+	if err := adapter.client.getJSON(ctx, endpoint, "/Users/"+url.PathEscape(accountRemoteID), &user); err != nil {
+		return nil, err
+	}
+	if user.Policy.EnableAllFolders {
+		return nil, nil
+	}
+	// The policy names a folder by GUID. Jellyfin uses the same value as the
+	// library ID; Emby has a separate numeric library ID.
+	var folders []struct {
+		ItemID string `json:"ItemId"`
+		GUID   string `json:"Guid"`
+	}
+	if err := adapter.client.getJSON(ctx, endpoint, "/Library/VirtualFolders", &folders); err != nil {
+		return nil, err
+	}
+	enabled := make(map[string]struct{}, len(user.Policy.EnabledFolders))
+	for _, folder := range user.Policy.EnabledFolders {
+		enabled[normalizeFolderID(folder)] = struct{}{}
+	}
+	remoteIDs := make([]string, 0, len(enabled))
+	for _, folder := range folders {
+		_, byID := enabled[normalizeFolderID(folder.ItemID)]
+		_, byGUID := enabled[normalizeFolderID(folder.GUID)]
+		if folder.ItemID != "" && (byID || (folder.GUID != "" && byGUID)) {
+			remoteIDs = append(remoteIDs, folder.ItemID)
+		}
+	}
+	return remoteIDs, nil
+}
+
+// normalizeFolderID makes GUIDs comparable whether or not they are written with dashes.
+func normalizeFolderID(value string) string {
+	return strings.ToLower(strings.ReplaceAll(value, "-", ""))
 }
 
 func (adapter *MediaBrowserAdapter) ReadInventory(ctx context.Context, request InventoryRequest) ([]InventoryItem, error) {

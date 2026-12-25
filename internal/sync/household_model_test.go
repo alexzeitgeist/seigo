@@ -44,8 +44,22 @@ type householdServer struct {
 	state               [householdAccounts]map[string]householdState // key: "m<i>" or "e<i>"
 	// shared lists the libraries a Plex account may read; nil means all.
 	shared [householdAccounts]map[string]bool
+	// hidden lists the libraries a Jellyfin or Emby user's policy does not enable.
+	hidden [householdAccounts]map[string]bool
 
-	requests, bytes, writes, forbidden, badRequests atomic.Int64
+	// refused counts writes to an item the user cannot open.
+	requests, bytes, writes, forbidden, badRequests, refused atomic.Int64
+}
+
+func (server *householdServer) mediaBrowserLibraries() []string {
+	libraries := make([]string, 0, server.movieLibs+server.showLibs)
+	for index := range server.movieLibs {
+		libraries = append(libraries, "ml"+strconv.Itoa(index))
+	}
+	for index := range server.showLibs {
+		libraries = append(libraries, "sl"+strconv.Itoa(index))
+	}
+	return libraries
 }
 
 // householdBaseTime is "now" for generated play dates.
@@ -398,21 +412,49 @@ func (server *householdServer) serveMediaBrowser(writer http.ResponseWriter, req
 		server.send(writer, users)
 	case path == "/Library/VirtualFolders":
 		folders := make([]any, 0)
-		for index := range server.movieLibs {
-			folders = append(folders, map[string]string{"ItemId": "ml" + strconv.Itoa(index), "Name": "Movies " + strconv.Itoa(index), "CollectionType": "movies"})
-		}
-		for index := range server.showLibs {
-			folders = append(folders, map[string]string{"ItemId": "sl" + strconv.Itoa(index), "Name": "Shows " + strconv.Itoa(index), "CollectionType": "tvshows"})
+		for _, library := range server.mediaBrowserLibraries() {
+			folder := map[string]string{"ItemId": library, "Name": "Library " + library, "CollectionType": "movies"}
+			if library[0] == 's' {
+				folder["CollectionType"] = "tvshows"
+			}
+			if server.embyDates {
+				// Emby names a library by number in the API and by GUID in a policy.
+				folder["Guid"] = "guid-" + library
+			}
+			folders = append(folders, folder)
 		}
 		server.send(writer, folders)
 	case strings.HasPrefix(path, "/Users/"):
 		parts := strings.Split(strings.TrimPrefix(path, "/Users/"), "/")
 		account, _ := strconv.Atoi(strings.TrimPrefix(parts[0], "u"))
 		switch {
+		case len(parts) == 1:
+			enabled := make([]string, 0)
+			for _, library := range server.mediaBrowserLibraries() {
+				if !server.hidden[account][library] {
+					if server.embyDates {
+						library = "guid-" + library
+					}
+					enabled = append(enabled, library)
+				}
+			}
+			server.send(writer, map[string]any{"Id": parts[0], "Policy": map[string]any{"EnableAllFolders": len(server.hidden[account]) == 0, "EnabledFolders": enabled}})
 		case len(parts) == 2 && parts[1] == "Items":
 			library := query.Get("ParentId")
 			filter := map[string]string{"IsPlayed": "watched", "IsResumable": "progress"}[query.Get("Filters")]
-			keys := server.filtered(account, server.keysIn(library, true, true), filter, query.Get("SortBy") == "DatePlayed")
+			keys := server.keysIn(library, true, true)
+			// Emby lists nothing from a library the user cannot open. Jellyfin
+			// lists it when the library is named, and only refuses writes.
+			if server.embyDates || library == "" {
+				visible := keys[:0:0]
+				for _, key := range keys {
+					if !server.hidden[account][server.libraryOf(key)] {
+						visible = append(visible, key)
+					}
+				}
+				keys = visible
+			}
+			keys = server.filtered(account, keys, filter, query.Get("SortBy") == "DatePlayed")
 			full := query.Get("Fields") != ""
 			items := make([]any, 0, len(keys))
 			if strings.Contains(query.Get("IncludeItemTypes"), "Series") {
@@ -446,6 +488,10 @@ func (server *householdServer) serveMediaBrowser(writer http.ResponseWriter, req
 				return
 			}
 			server.send(writer, server.mediaBrowserEntry(account, parts[2], false))
+		case len(parts) >= 3 && (parts[1] == "PlayedItems" || (len(parts) == 4 && parts[3] == "UserData")) && server.hidden[account][server.libraryOf(parts[2])]:
+			// A user cannot change user data in a library that is hidden from them.
+			server.refused.Add(1)
+			http.NotFound(writer, request)
 		case len(parts) == 3 && parts[1] == "PlayedItems":
 			server.writes.Add(1)
 			if request.Method == http.MethodDelete {

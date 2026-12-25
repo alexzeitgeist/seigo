@@ -83,10 +83,10 @@ func (service *Service) prepareAccountAccesses(
 			continue
 		}
 		access := accountAccess{mappedAccount: mapped, remote: account, endpoint: endpoint}
-		// The connection credential reads every library. An account credential
-		// only reads the libraries shared with that account.
-		if restrictsLibraries && account.CredentialState == providers.CredentialAccount {
-			remoteIDs, err := libraryReader.AccessibleLibraries(ctx, endpoint)
+		// Ask the server which libraries the account may use. Reading or
+		// writing another library fails, or reads data the account cannot use.
+		if restrictsLibraries {
+			remoteIDs, err := libraryReader.AccessibleLibraries(ctx, endpoint, account.RemoteID)
 			if err != nil {
 				issues = append(issues, ScanIssue{
 					ConnectionID: connection.ID, ConnectionName: connection.Name,
@@ -95,9 +95,11 @@ func (service *Service) prepareAccountAccesses(
 				})
 				continue
 			}
-			access.libraries = make(map[string]struct{}, len(remoteIDs))
-			for _, remoteID := range remoteIDs {
-				access.libraries[remoteID] = struct{}{}
+			if remoteIDs != nil {
+				access.libraries = make(map[string]struct{}, len(remoteIDs))
+				for _, remoteID := range remoteIDs {
+					access.libraries[remoteID] = struct{}{}
+				}
 			}
 		}
 		accesses = append(accesses, access)

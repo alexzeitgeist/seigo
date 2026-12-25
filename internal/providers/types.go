@@ -204,11 +204,12 @@ type IncrementalPlaybackReader interface {
 	SupportsAccountWidePoll() bool
 }
 
-// AccountLibraryReader lists the libraries one account credential may read.
-// Providers that share libraries per account implement it so scans and polls
-// skip the libraries an account was not given instead of failing on them.
+// AccountLibraryReader lists the libraries one account may use, by remote ID.
+// A nil list means the account is not restricted. Providers that give
+// libraries to accounts individually implement it so scans and polls skip the
+// libraries an account was not given instead of failing on them.
 type AccountLibraryReader interface {
-	AccessibleLibraries(context.Context, Endpoint) ([]string, error)
+	AccessibleLibraries(ctx context.Context, endpoint Endpoint, accountRemoteID string) ([]string, error)
 }
 
 type StateWriter interface {

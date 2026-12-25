@@ -49,6 +49,11 @@ var householdPlexShares = [householdAccounts][]string{
 // only duplicates files of another one.
 const householdExcludedPlexLibrary = "sl2"
 
+// householdHiddenLibrary is a movie library that member5's policy does not
+// enable on Jellyfin and on Emby. Its movie m3 is in Plex library ml3, which
+// is shared with member5.
+const householdHiddenLibrary = "ml3"
+
 func newHousehold(t *testing.T, size householdSize) *household {
 	t.Helper()
 	ctx := t.Context()
@@ -58,6 +63,8 @@ func newHousehold(t *testing.T, size householdSize) *household {
 		emby:     newHouseholdServer(size, 6, 2),
 	}
 	model.emby.embyDates = true
+	model.jellyfin.hidden[5] = map[string]bool{householdHiddenLibrary: true}
+	model.emby.hidden[5] = map[string]bool{householdHiddenLibrary: true}
 	for account, libraries := range householdPlexShares {
 		if libraries == nil {
 			continue
@@ -514,6 +521,32 @@ func TestHouseholdStaysInSyncThroughWebhooksAlone(t *testing.T) {
 		}
 	})
 
+	t.Run("a library hidden from a user on another server is left alone", func(t *testing.T) {
+		// member5 finishes m3 on Plex. On Jellyfin and Emby that movie is in a
+		// library the member cannot open: there is nothing to write there.
+		if model.plex.libraryOf("m3") != "ml3" || model.jellyfin.libraryOf("m3") != householdHiddenLibrary {
+			t.Fatalf("test setup: m3 is in %s on Plex and %s on Jellyfin", model.plex.libraryOf("m3"), model.jellyfin.libraryOf("m3"))
+		}
+		model.plex.set(5, "m3", householdState{watched: true, lastPlayed: time.Now().Add(-15 * time.Minute).Unix()})
+		report, err := model.sync.ReconcileWebhooks(ctx, []syncdomain.PlaybackRefreshHint{hint(model.plexConnection, 5, "m3")})
+		if err != nil || report.Failed != 0 || report.Writes != 0 {
+			t.Fatalf("webhook reconcile = %+v, %v; want no write and no failure", report, err)
+		}
+		if model.jellyfin.refused.Load() != 0 || model.emby.refused.Load() != 0 {
+			t.Fatalf("writes into a hidden library: jellyfin %d, emby %d", model.jellyfin.refused.Load(), model.emby.refused.Load())
+		}
+		// m9 is in the visible library ml3 of nobody: on Jellyfin it is in ml3 too.
+		// m10 is in Plex ml3 and Jellyfin ml4, which member5 can open.
+		if model.plex.libraryOf("m10") != "ml3" || model.jellyfin.libraryOf("m10") == householdHiddenLibrary {
+			t.Fatalf("test setup: m10 is in %s on Plex and %s on Jellyfin", model.plex.libraryOf("m10"), model.jellyfin.libraryOf("m10"))
+		}
+		model.plex.set(5, "m10", householdState{watched: true, lastPlayed: time.Now().Add(-14 * time.Minute).Unix()})
+		report, err = model.sync.ReconcileWebhooks(ctx, []syncdomain.PlaybackRefreshHint{hint(model.plexConnection, 5, "m10")})
+		if err != nil || report.Failed != 0 || report.Writes != 2 || !model.jellyfin.get(5, "m10").watched || !model.emby.get(5, "m10").watched {
+			t.Fatalf("webhook reconcile for a visible library = %+v, %v", report, err)
+		}
+	})
+
 	t.Run("polling catches a change that sent no webhook", func(t *testing.T) {
 		model.emby.set(3, "m7", householdState{watched: true, lastPlayed: time.Now().Add(-20 * time.Minute).Unix()})
 		report, err := model.sync.ReconcilePoll(ctx)
@@ -531,7 +564,7 @@ func TestHouseholdStaysInSyncThroughWebhooksAlone(t *testing.T) {
 
 	// Throughout, only the people who did something changed, and Plex never
 	// had to refuse a request for a library or for the session list.
-	changed := map[int]map[string]bool{1: {"m5": true}, 2: {"e4": true}, 3: {"m7": true}}
+	changed := map[int]map[string]bool{1: {"m5": true}, 2: {"e4": true}, 3: {"m7": true}, 5: {"m3": true, "m10": true}}
 	for server, snapshots := range bystanders {
 		for account := range householdAccounts {
 			after := server.snapshot(account)

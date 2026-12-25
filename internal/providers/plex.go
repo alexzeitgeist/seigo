@@ -214,8 +214,9 @@ func (adapter *PlexAdapter) applyServerAccountNames(ctx context.Context, endpoin
 }
 
 // AccessibleLibraries lists the library sections the credential may read. A
-// shared or Plex Home account only sees the sections shared with it.
-func (adapter *PlexAdapter) AccessibleLibraries(ctx context.Context, endpoint Endpoint) ([]string, error) {
+// shared or Plex Home account only sees the sections shared with it. The
+// account is identified by its credential, so the ID is not needed.
+func (adapter *PlexAdapter) AccessibleLibraries(ctx context.Context, endpoint Endpoint, _ string) ([]string, error) {
 	libraries, err := adapter.DiscoverLibraries(ctx, endpoint)
 	if err != nil {
 		return nil, err
