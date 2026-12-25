@@ -214,7 +214,8 @@ func (service *Service) pollConnection(
 	}
 
 	fallbackScan := func(library connections.Library, reason string) error {
-		libRes := scanLibrary(ctx, connection, library, reader, playbackReader, accesses, now)
+		readers, _ := splitLibraryAccesses(accesses, library)
+		libRes := scanLibrary(ctx, connection, library, reader, playbackReader, readers, now)
 		out.providerDuration += libRes.providerDuration
 		out.checkedItems += libRes.providerItems
 		out.issues = append(out.issues, libRes.issues...)
@@ -242,6 +243,10 @@ func (service *Service) pollConnection(
 		}
 		if !library.Enabled {
 			allSupportedEnabled = false
+			continue
+		}
+		// A library that is shared with none of the linked accounts has nothing to poll.
+		if readers, _ := splitLibraryAccesses(accesses, library); len(readers) == 0 {
 			continue
 		}
 		enabledLibraries = append(enabledLibraries, library)
@@ -382,6 +387,9 @@ func (service *Service) pollConnection(
 				continue
 			}
 			for acctIndex := range remainingAccesses {
+				if !remainingAccesses[acctIndex].canRead(pollableLibraries[libIndex]) {
+					continue
+				}
 				tasks = append(tasks, libAcctTask{libIndex: libIndex, acctIndex: acctIndex})
 			}
 		}
@@ -450,6 +458,9 @@ func (service *Service) pollConnection(
 			)
 			for acctIndex, outcome := range outcomes[libIndex] {
 				access := remainingAccesses[acctIndex]
+				if !access.canRead(library) {
+					continue
+				}
 				out.providerDuration += outcome.providerDuration
 				if outcome.err != nil {
 					libIssues = append(libIssues, ScanIssue{

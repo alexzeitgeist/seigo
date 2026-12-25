@@ -23,6 +23,31 @@ type accountAccess struct {
 	mappedAccount
 	remote   connections.RemoteAccount
 	endpoint providers.Endpoint
+	// libraries holds the remote IDs of the libraries the account may read.
+	// It is nil when the provider does not restrict libraries per account.
+	libraries map[string]struct{}
+}
+
+func (access accountAccess) canRead(library connections.Library) bool {
+	if access.libraries == nil {
+		return true
+	}
+	_, ok := access.libraries[library.RemoteID]
+	return ok
+}
+
+// splitLibraryAccesses separates the accounts that may read a library from the
+// accounts it is not shared with.
+func splitLibraryAccesses(accesses []accountAccess, library connections.Library) (readers, excluded []accountAccess) {
+	readers = make([]accountAccess, 0, len(accesses))
+	for _, access := range accesses {
+		if access.canRead(library) {
+			readers = append(readers, access)
+		} else {
+			excluded = append(excluded, access)
+		}
+	}
+	return readers, excluded
 }
 
 type connectionScan struct {
@@ -46,6 +71,7 @@ func (service *Service) prepareAccountAccesses(
 ) ([]accountAccess, []ScanIssue) {
 	accesses := make([]accountAccess, 0, len(mappedAccounts))
 	var issues []ScanIssue
+	libraryReader, restrictsLibraries := service.providers.AccountLibraryReader(connection.Kind)
 	for _, mapped := range mappedAccounts {
 		_, account, endpoint, err := service.connections.InventoryAccess(ctx, mapped.account.ID)
 		if err != nil {
@@ -56,7 +82,25 @@ func (service *Service) prepareAccountAccesses(
 			})
 			continue
 		}
-		accesses = append(accesses, accountAccess{mappedAccount: mapped, remote: account, endpoint: endpoint})
+		access := accountAccess{mappedAccount: mapped, remote: account, endpoint: endpoint}
+		// The connection credential reads every library. An account credential
+		// only reads the libraries shared with that account.
+		if restrictsLibraries && account.CredentialState == providers.CredentialAccount {
+			remoteIDs, err := libraryReader.AccessibleLibraries(ctx, endpoint)
+			if err != nil {
+				issues = append(issues, ScanIssue{
+					ConnectionID: connection.ID, ConnectionName: connection.Name,
+					AccountID: mapped.account.ID, AccountName: mapped.account.Name,
+					Message: fmt.Sprintf("list %s libraries for account: %v", connection.Kind, err),
+				})
+				continue
+			}
+			access.libraries = make(map[string]struct{}, len(remoteIDs))
+			for _, remoteID := range remoteIDs {
+				access.libraries[remoteID] = struct{}{}
+			}
+		}
+		accesses = append(accesses, access)
 	}
 	return accesses, issues
 }
@@ -80,7 +124,12 @@ func (service *Service) scanConnection(ctx context.Context, connection connectio
 		if !library.Enabled || !library.Supported {
 			continue
 		}
-		libResult := scanLibrary(ctx, connection, library, reader, playbackReader, accesses, now)
+		readers, excluded := splitLibraryAccesses(accesses, library)
+		libResult := scanLibrary(ctx, connection, library, reader, playbackReader, readers, now)
+		// An account the library is not shared with keeps no items in it.
+		for _, access := range excluded {
+			libResult.snapshots = append(libResult.snapshots, AccountSnapshot{AccountID: access.remote.ID, LibraryID: library.ID})
+		}
 		scan.providerDuration += libResult.providerDuration
 		scan.providerItems += libResult.providerItems
 		scan.issues = append(scan.issues, libResult.issues...)
@@ -372,5 +421,5 @@ func buildAccountSnapshot(
 			DirectIDs: item.DirectIDs, SeriesIDs: item.SeriesIDs, Playback: item.Playback, ScannedAt: now,
 		})
 	}
-	return AccountSnapshot{AccountID: access.remote.ID, LibraryID: library.ID, Items: items}
+	return AccountSnapshot{AccountID: access.remote.ID, LibraryID: library.ID, ScannedAt: now, Items: items}
 }

@@ -256,6 +256,7 @@ func (service *Service) RefreshPlayback(ctx context.Context, request PlaybackRef
 	result.Reason = "item_not_in_inventory"
 	if result.Updated {
 		result.Reason = "updated"
+		result.Playback = playback
 		accountItemID, personID, canonicalID, targetErr := service.repository.PlaybackRefreshTarget(ctx, account.ID, connection.ID, request.RemoteItemID)
 		if targetErr != nil {
 			return result, targetErr

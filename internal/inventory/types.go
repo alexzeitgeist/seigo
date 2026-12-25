@@ -50,10 +50,13 @@ type AccountItem struct {
 }
 
 // AccountSnapshot is one successful account-library read. Failed reads are
-// omitted so storage keeps the last known snapshot for that scope.
+// omitted so storage keeps the last known snapshot for that scope. ScannedAt
+// is zero when the account has no access to the library: the snapshot then
+// only clears what was stored for that scope.
 type AccountSnapshot struct {
 	AccountID string
 	LibraryID string
+	ScannedAt time.Time
 	Items     []AccountItem
 }
 
@@ -269,6 +272,7 @@ type PollResult struct {
 }
 
 // PlaybackRefreshResult explains whether one account item could be refreshed.
+// Playback is the state the provider returned when Updated is true.
 type PlaybackRefreshResult struct {
 	Updated       bool
 	Reason        string
@@ -276,6 +280,7 @@ type PlaybackRefreshResult struct {
 	AccountItemID string
 	PersonID      string
 	CanonicalID   string
+	Playback      providers.Playback
 }
 
 func (request PageRequest) Normalize() PageRequest {

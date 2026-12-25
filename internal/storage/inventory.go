@@ -178,6 +178,10 @@ func (store *Store) ReplaceInventorySnapshotsChecked(ctx context.Context, snapsh
 	for snapshotIndex := range snapshots {
 		snapshot := &snapshots[snapshotIndex]
 		var latest int64
+		// A successful read marks the library as scanned even when it is empty.
+		if !snapshot.ScannedAt.IsZero() {
+			latest = snapshot.ScannedAt.Unix()
+		}
 		for itemIndex := range snapshot.Items {
 			if ts := snapshot.Items[itemIndex].ScannedAt.Unix(); ts > latest {
 				latest = ts
@@ -1934,13 +1938,19 @@ func (store *Store) LookupAccountItemsByRemoteIDs(
 }
 
 // ApplyPlaybackPollUpdates records only the playback rows that changed during
-// a poll and advances the library's last_scanned_at_unix timestamp.
+// a poll and advances the library's last_scanned_at_unix timestamp. A poll
+// that found no change writes nothing: the timestamp only has to tell polls
+// that the library was scanned once, and a commit per library and poll would
+// otherwise be the main source of disk writes while nothing happens.
 func (store *Store) ApplyPlaybackPollUpdates(
 	ctx context.Context,
 	libraryID string,
 	scannedAt time.Time,
 	updates []inventory.PlaybackUpdate,
 ) error {
+	if len(updates) == 0 {
+		return nil
+	}
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin playback poll updates: %w", err)
