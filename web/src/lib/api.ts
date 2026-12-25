@@ -229,12 +229,16 @@ export type SyncMutation = {
   applied_at?: string;
 };
 
+/** "baseline" copies one account over the others; "merge" never removes progress. */
+export type SyncStrategy = "baseline" | "merge";
+
 export type SyncPlan = {
   id: string;
   person_id: string;
   person_name: string;
   baseline_account_id: string;
   baseline_name: string;
+  strategy?: SyncStrategy;
   status: "preview" | "applying" | "applied" | "failed";
   created_at: string;
   applied_at?: string;
@@ -559,10 +563,10 @@ export const api = {
     const parameters = new URLSearchParams({ limit: "50", offset: String(offset) });
     return request<SyncMutationPage>(`/api/v1/sync-plans/${encodeURIComponent(planID)}/mutations?${parameters}`, { signal });
   },
-  previewInitialSync: (personID: string, baselineAccountID: string) =>
+  previewInitialSync: (personID: string, baselineAccountID: string, strategy: SyncStrategy = "baseline") =>
     request<SyncPlan>(`/api/v1/people/${encodeURIComponent(personID)}/sync-preview`, {
       method: "POST",
-      body: JSON.stringify({ baseline_account_id: baselineAccountID }),
+      body: JSON.stringify({ baseline_account_id: baselineAccountID, strategy }),
     }),
   applySyncPlan: (planID: string) =>
     request<SyncPlan>(`/api/v1/sync-plans/${encodeURIComponent(planID)}/apply`, { method: "POST" }),

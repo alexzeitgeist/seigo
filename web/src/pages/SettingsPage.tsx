@@ -61,7 +61,7 @@ export function SettingsPage() {
           <section className="panel settings-panel" aria-labelledby="schedule-title">
             <PanelHeader id="schedule-title" title={<><Clock3 aria-hidden="true" /> Sync schedule</>} />
             <form className="stack-form" onSubmit={submitSchedule}>
-              <label><span>Check for changes every</span><div className="unit-input"><input max={1440} min={30} onChange={(event) => setPollMinutes(event.target.valueAsNumber)} required step={5} type="number" value={visiblePollMinutes} /><span>minutes</span></div><small>Default: 30 minutes. Range: 30 minutes to 24 hours.</small></label>
+              <label><span>Check for changes every</span><div className="unit-input"><input max={1440} min={0} onChange={(event) => setPollMinutes(event.target.valueAsNumber)} required step={5} type="number" value={visiblePollMinutes} /><span>minutes</span></div><small>Default: 30 minutes. Range: 30 minutes to 24 hours, or 0 to rely on webhooks and the full scan.</small></label>
               <label><span>Refresh servers and scan everything every</span><div className="unit-input"><input max={168} min={0.25} onChange={(event) => setFullCheckHours(event.target.valueAsNumber)} required step={0.25} type="number" value={visibleFullCheckHours} /><span>hours</span></div><small>Default: 24 hours. Range: 15 minutes to 7 days.</small></label>
               <StatefulButton active={saveSchedule.isPending} activeContent={<><WorkingIcon active /> Saving...</>} variant="primary" disabled={saveSchedule.isPending} idleContent="Save schedule" type="submit" />
             </form>

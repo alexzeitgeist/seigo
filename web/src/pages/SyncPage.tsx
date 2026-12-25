@@ -11,6 +11,7 @@ import { MotionPage } from "../components/MotionPage";
 import { StatusLabel } from "../components/StatusLabel";
 import { StatefulButton } from "../components/StatefulButton";
 import { SyncPlanPreview } from "../components/SyncPlanPreview";
+import { Toggle } from "../components/Toggle";
 import { WorkingIcon } from "../components/WorkingIcon";
 import { api, type AccountItem, type Person, type PlaybackConflict, type SyncPlan } from "../lib/api";
 import { useToast } from "../lib/toast-context";
@@ -24,6 +25,7 @@ export function SyncPage() {
   const initialized = useRef(false);
   const [personID, setPersonID] = useState("");
   const [startingAccountID, setStartingAccountID] = useState("");
+  const [merge, setMerge] = useState(false);
   const [activePlan, setActivePlan] = useState<SyncPlan | null>(null);
   const [selectedItem, setSelectedItem] = useState<AccountItem | null>(null);
   const peopleQuery = useQuery({ queryKey: ["people"], queryFn: ({ signal }) => api.people(signal) });
@@ -45,7 +47,7 @@ export function SyncPage() {
     queryClient.invalidateQueries({ queryKey: ["overview"] }),
   ]);
   const preview = useMutation({
-    mutationFn: () => api.previewInitialSync(personID, startingAccountID),
+    mutationFn: () => api.previewInitialSync(personID, startingAccountID, merge ? "merge" : "baseline"),
     onSuccess: (plan) => { setActivePlan(plan); pushToast(`${plan.mutation_count} changes are ready to review. Nothing has been changed yet.`, { tone: "info" }); },
     onError: (error) => pushToast(error.message, { tone: "error" }),
   });
@@ -85,12 +87,17 @@ export function SyncPage() {
     setActivePlan(null);
   }
 
+  function selectMerge(next: boolean) {
+    setMerge(next);
+    setActivePlan(null);
+  }
+
   return (
     <MotionPage>
         <PageHeader title="Initial sync" description="Choose the starting watch state. Later changes sync automatically." />
         {error && <InlineMessage tone="error">{error}</InlineMessage>}
 
-        <InitialSyncSetup busy={busy} onPreview={() => preview.mutate()} onSelectPerson={selectPerson} onSelectStartingAccount={selectStartingAccount} people={people} personID={personID} preparing={preview.isPending} startingAccountID={startingAccountID} />
+        <InitialSyncSetup busy={busy} merge={merge} onPreview={() => preview.mutate()} onSelectMerge={selectMerge} onSelectPerson={selectPerson} onSelectStartingAccount={selectStartingAccount} people={people} personID={personID} preparing={preview.isPending} startingAccountID={startingAccountID} />
 
         {activePlan && <SyncPlanPreview applying={apply.isPending} baselineName={activeBaselineName} busy={busy} key={activePlan.id} onApply={() => apply.mutate(activePlan.id)} onSelectItem={setSelectedItem} plan={activePlan} />}
 
@@ -115,15 +122,19 @@ type InitialSyncSetupProps = {
   startingAccountID: string;
   busy: boolean;
   preparing: boolean;
+  /** Merge keeps what is watched on any linked user instead of copying one user over the others. */
+  merge?: boolean;
+  onSelectMerge?: (merge: boolean) => void;
   onSelectPerson: (personID: string) => void;
   onSelectStartingAccount: (accountID: string) => void;
   onPreview: () => void;
 };
 
-export function InitialSyncSetup({ people, personID, startingAccountID, busy, preparing, onSelectPerson, onSelectStartingAccount, onPreview }: InitialSyncSetupProps) {
+export function InitialSyncSetup({ people, personID, startingAccountID, busy, preparing, merge = false, onSelectMerge, onSelectPerson, onSelectStartingAccount, onPreview }: InitialSyncSetupProps) {
   const selectedPerson = people.find((person) => person.id === personID);
   const startingAccount = selectedPerson?.mappings.find((mapping) => mapping.account.id === startingAccountID)?.account;
-  const destinationMappings = startingAccount ? selectedPerson?.mappings.filter((mapping) => mapping.account.id !== startingAccountID && mapping.account.sync_direction !== "send_only") ?? [] : [];
+  // A merge can also write to the starting user; a copy never does.
+  const destinationMappings = startingAccount ? selectedPerson?.mappings.filter((mapping) => (merge || mapping.account.id !== startingAccountID) && mapping.account.sync_direction !== "send_only") ?? [] : [];
 
   return (
     <section className="panel initial-sync-panel" aria-labelledby="starting-state-title">
@@ -142,6 +153,7 @@ export function InitialSyncSetup({ people, personID, startingAccountID, busy, pr
             </div>
           </div>
         </div>
+        {onSelectMerge && <Toggle checked={merge} disabled={busy} label="Merge instead of copying: keep what is watched on any linked user, and never mark anything unwatched" onChange={(event) => onSelectMerge(event.target.checked)} />}
         <div className="initial-sync-actions"><StatefulButton active={preparing} activeContent={<><WorkingIcon active /> Preparing...</>} variant="primary" disabled={busy || !startingAccount || destinationMappings.length === 0} idleContent={<><Eye aria-hidden="true" /> Preview changes</>} onClick={onPreview} type="button" /></div>
       </div>
       {selectedPerson && selectedPerson.mappings.length < 2 && <p className="page-note initial-sync-note"><UsersRound aria-hidden="true" /> <span>Link at least two server users first. <Link to="/people">Open people</Link></span></p>}
