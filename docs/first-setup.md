@@ -20,7 +20,7 @@ Choose the sync direction before you select **Test and add**. **Send only** supp
 
 Open the server management dialog to select the libraries that must take part in matching and sync. Excluded libraries are not scanned.
 
-Plex Home users can require a four-digit PIN. Enter or change the PIN beside that discovered account in the server management dialog. `seigo` exchanges it with Plex for a server-specific account token. It does not store the PIN.
+Plex Home members whose share has a server token are ready at once. Other members need one profile switch: enter the four-digit PIN beside that discovered account in the server management dialog, or leave it empty for a profile without a PIN. `seigo` exchanges it with Plex for a server-specific account token. It does not store the PIN.
 
 ## 4. Map People
 
@@ -46,13 +46,15 @@ Open Sync. Select the Person and the server account whose current state must see
 
 The apply operation does not change an item that is active on its destination server. The plan remains failed and retryable until all provider writes succeed and no destination item is active. A retry skips mutations that already succeeded.
 
+Copying overwrites the other accounts with the starting account's state, including "unwatched". Turn on **Merge instead of copying** when the servers already hold watch history that must not be lost, for example after another sync tool. A merge never marks anything unwatched: an item that is watched on any linked account becomes watched on all of them. Otherwise the most recently played resume position is copied, unless it is older than 30 days; older positions stay where they are. The starting account then only breaks ties.
+
 The starting server is used once. After initialization, no server remains authoritative. The newest explicit playback change normally wins. If the latest changes from two accounts disagree within two minutes, Seigo opens a conflict for review. States written by Seigo do not count as new user actions.
 
 A later forward advance or completion can clear an old conflict automatically. Seigo checks that the other account has no newer competing state before it writes the advance. Rewinds, manual resets, and new competing changes still require review. For manual resolution on Sync, select the account to use. Seigo reads that account's current state before it applies the choice, so an old conflict cannot restore stale progress. The conflict remains open if a required destination is active or a write fails. Send-only accounts remain unchanged.
 
 ## 7. Enable automation
 
-Open Settings. Keep the default 30-minute check and 24-hour full scan unless the server size requires another schedule. Create a webhook URL in each server dialog and add it to that media server's webhook configuration. See [Provider notes](providers.md#webhooks) for the Jellyfin and Emby payload template. This step is optional because polling works without webhooks.
+Open Settings. Keep the default 30-minute check and 24-hour full scan unless the server size requires another schedule. Create a webhook URL in each server dialog and add it to that media server's webhook configuration. See [Provider notes](providers.md#webhooks) for each server's settings. This step is optional because polling works without webhooks. When every server sends webhooks, you can set the check interval to `0` and rely on webhooks and the full scan.
 
 If needed, enable problem notifications and add a generic webhook URL. The default sends an alert after three failed checks and sends a recovery message when synchronization works again.
 

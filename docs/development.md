@@ -37,6 +37,19 @@ backend checks. PostgreSQL tests use a separate temporary schema for each test;
 the test user must have permission to create schemas. The PostgreSQL tests fail
 if this variable is missing. CI starts PostgreSQL and sets this variable.
 
+`docker build .` runs the same checks without any local setup. Its `test` stage
+starts a temporary PostgreSQL server, and the binary is only built when the
+frontend and backend checks pass. Run only the checks with
+`docker build --target test .`.
+
+`internal/sync/household_test.go` models one household end to end: three servers
+on shared storage, six People, and Plex Home members who each see different
+libraries. It drives the real provider adapters against fake servers and asserts
+what reaches which account, how many requests a webhook costs, and that a quiet
+poll writes nothing. `internal/automation/testdata/webhooks.jsonl` holds the
+structure of webhook payloads recorded from real servers, with all values
+replaced; `TestRecordedWebhookShapesAreRouted` pins how each one is handled.
+
 The backend uses Go and Chi. The frontend uses React, TanStack Router, Query, Form,
 and Table, Tailwind CSS, and Motion. Domain terms and design decisions are recorded
 in [GLOSSARY.md](../GLOSSARY.md) and the [ADRs](adr).

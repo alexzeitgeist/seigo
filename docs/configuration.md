@@ -16,6 +16,8 @@ or a complete environment configuration. See [OIDC login](oidc.md).
 | `SEIGO_SESSION_TTL` | `168h` | Administrator session lifetime, from `1h` to `720h` |
 | `SEIGO_COOKIE_SECURE` | `false` | Require HTTPS for the session cookie |
 | `SEIGO_LOG_LEVEL` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic`, or `disabled` |
+| `SEIGO_PROGRESS_INTERVAL` | Adaptive, about one minute | How long playback progress webhooks for one item are collected before it is synchronized: a duration from `30s` to `1h`, or `off` to wait for the pause, stop or finish event |
+| `SEIGO_RUN_RETENTION` | Keep everything | How long finished checks stay in the history, such as `90d` or `720h`; at least one day. Older checks are removed after a scheduled full scan |
 
 The Docker image listens on `0.0.0.0:7346` and stores its database and key under
 `/data`. Mount a persistent volume there.
@@ -41,6 +43,14 @@ SQLite compaction.
 Under **Settings**, the default check interval is 30 minutes and the default full
 scan interval is 24 hours. Provider webhooks can trigger earlier checks. See
 [Provider notes](providers.md#webhooks) to configure them.
+
+Set the check interval to `0` to turn polling off. Webhooks then carry playback
+changes, and the full scan catches what they miss, such as a client that lost its
+connection before it reported a stop. Only do this when every server sends
+webhooks. A check that finds nothing writes nothing to the database.
+
+After a failed check, `seigo` retries a full scan after 30 seconds, 2, 10 and 30
+minutes, and then every hour until a full scan succeeds.
 
 Problem notifications are off by default. You can send them to a generic webhook
 after 1 to 10 failed checks. The default threshold is three checks. A recovery

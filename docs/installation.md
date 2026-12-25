@@ -64,6 +64,11 @@ docker build -t seigo:local \
 
 Then run `seigo:local` in place of `ghcr.io/nuxencs/seigo:latest`.
 
+The build checks the application before it produces the image: it lints and tests
+the frontend, then runs `go vet` and the backend tests against SQLite and a
+PostgreSQL server that only exists during the build. A failing check fails the
+build. Add `--build-arg RUN_TESTS=0` to skip the checks.
+
 ## Release binary
 
 Download the archive for your system from
