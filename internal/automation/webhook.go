@@ -51,7 +51,7 @@ const (
 )
 
 // ignoredEventPrefixes are Emby event groups that never change playback state.
-var ignoredEventPrefixes = []string{"system.", "user.", "users.", "plugins.", "packages.", "devices.", "livetv.", "recordings.", "activitylog."}
+var ignoredEventPrefixes = []string{"system.", "user.", "users.", "plugins.", "packages.", "devices.", "livetv.", "recordings.", "scheduledtasks.", "external.", "activitylog."}
 
 func parseWebhook(connectionID, contentType string, payload []byte) webhookEvent {
 	result := webhookEvent{request: reconcileRequest{trigger: TriggerWebhook, connectionID: connectionID, events: 1, fallbackReason: "invalid_payload"}}

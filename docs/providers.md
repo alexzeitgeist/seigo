@@ -16,6 +16,7 @@
 - Use an administrator API key.
 - Jellyfin 12 disables legacy authentication by default. `seigo` sends the key in the supported `Authorization` header. Keep the existing key when you upgrade.
 - The connection credential reads and writes all discovered user states.
+- A user only takes part in the libraries that the user's policy enables. The key can list any library for any user, but Jellyfin refuses to save watch state in a library the user cannot open.
 - Watch, unwatch, resume, duration, last-played time, and active-session protection are supported.
 
 ## Emby
@@ -24,6 +25,7 @@
 - Emby uses the shared MediaBrowser protocol adapter and the same state contract as Jellyfin.
 - Watch, unwatch, resume, duration, last-played time, and active-session protection are supported.
 - The watched date is sent in Emby's own `yyyyMMddHHmmss` format; Jellyfin receives an ISO 8601 timestamp.
+- As with Jellyfin, a user only takes part in the libraries that the user's policy enables.
 
 ## Webhooks
 

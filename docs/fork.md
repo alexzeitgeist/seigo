@@ -14,6 +14,7 @@ schema as that revision.
 | Change | Why |
 | --- | --- |
 | A Plex account only reads the libraries shared with it | Plex answers 403 for a library that is not shared with a Plex Home member or friend. Every scan and poll counted that as a failure, so seigo stayed "degraded" and retried a full scan every 30 minutes. |
+| A Jellyfin or Emby user only takes part in the libraries its policy enables | With the administrator key Jellyfin lists a hidden library for any user but answers 404 when asked to save watch state there. One such item kept a run degraded, and an initial sync that contained one never completed. |
 | Plex Home members are discovered once | plex.tv lists a member by UUID in the Home listing and by numeric ID in the share listing. Both became accounts: one that asked for a PIN and one with a token. Their equal names made every Plex webhook ambiguous. |
 | Plex account names come from the server | Webhooks and sessions name the account as the server knows it, which can differ from the plex.tv display name. |
 | A profile switch works without a PIN | Managed Plex Home users often have none. |

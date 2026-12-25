@@ -156,6 +156,7 @@ func TestWebhookEventClassification(t *testing.T) {
 		reason        string
 	}{
 		{name: "Emby test notification", payload: `{"Event":"system.notificationtest"}`, ignored: true},
+		{name: "Emby scheduled task", payload: `{"Event":"scheduledtasks.completed"}`, ignored: true},
 		{name: "Emby favorite", payload: `{"Event":"item.markfavorite","User":{"Id":"u"},"Item":{"Id":"1","Type":"Movie"}}`, ignored: true},
 		{name: "Emby music added", payload: `{"Event":"library.new","Item":{"Id":"1","Type":"Audio"}}`, ignored: true},
 		{name: "Plex music added", payload: `{"event":"library.new","Metadata":{"type":"track","librarySectionID":3}}`, ignored: true},
