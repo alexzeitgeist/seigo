@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"net/http"
@@ -107,6 +108,14 @@ func (adapter *PlexAdapter) DiscoverAccounts(
 		IsAdministrator: true,
 		CredentialState: CredentialConnection,
 	}}
+	// plex.tv lists a Plex Home member by UUID in the Home listing and by numeric
+	// ID in the share listing. Joining on the numeric ID discovers each member
+	// once and attaches the share's server token to it. numericIDs maps those
+	// IDs to positions in accounts.
+	numericIDs := make(map[string]int)
+	if current.ID != 0 {
+		numericIDs[strconv.FormatInt(current.ID, 10)] = 0
+	}
 
 	var home struct {
 		Users []struct {
@@ -122,8 +131,12 @@ func (adapter *PlexAdapter) DiscoverAccounts(
 	}
 	if err := adapter.cloudClient.getJSON(ctx, cloudEndpoint, "/api/v2/home/users", &home); err == nil {
 		for _, user := range home.Users {
-			remoteID := firstNonEmpty(user.UUID, strconv.FormatInt(user.ID, 10))
+			numericID := strconv.FormatInt(user.ID, 10)
+			remoteID := firstNonEmpty(user.UUID, numericID)
 			if remoteID == currentID || remoteID == "" {
+				continue
+			}
+			if _, known := numericIDs[numericID]; known && user.ID != 0 {
 				continue
 			}
 			accounts = append(accounts, RemoteAccount{
@@ -132,15 +145,86 @@ func (adapter *PlexAdapter) DiscoverAccounts(
 				IsAdministrator: user.Admin,
 				CredentialState: CredentialRequiresPIN,
 			})
+			if user.ID != 0 {
+				numericIDs[numericID] = len(accounts) - 1
+			}
 		}
 	}
 
 	externalAccounts, err := adapter.discoverExternalAccounts(ctx, cloudEndpoint, server.ID)
 	if err == nil {
-		accounts = mergeAccounts(accounts, externalAccounts)
+		seen := make(map[string]struct{}, len(accounts))
+		for _, account := range accounts {
+			seen[account.RemoteID] = struct{}{}
+		}
+		for _, external := range externalAccounts {
+			if index, known := numericIDs[external.numericID]; known {
+				// The owner keeps the connection credential; a Home member uses the
+				// token of its share, so no profile switch or PIN is needed.
+				if index != 0 && external.account.Token != "" {
+					accounts[index].CredentialState = CredentialAccount
+					accounts[index].Token = external.account.Token
+				}
+				continue
+			}
+			if _, duplicate := seen[external.account.RemoteID]; duplicate {
+				continue
+			}
+			seen[external.account.RemoteID] = struct{}{}
+			accounts = append(accounts, external.account)
+			if external.numericID != "" {
+				numericIDs[external.numericID] = len(accounts) - 1
+			}
+		}
 	}
+	adapter.applyServerAccountNames(ctx, endpoint, accounts, numericIDs)
 	sort.Slice(accounts, func(left, right int) bool { return accounts[left].Name < accounts[right].Name })
 	return accounts, nil
+}
+
+// applyServerAccountNames renames accounts to the names the media server uses
+// itself. Plex webhooks and sessions identify an account only by that name,
+// which can differ from the plex.tv display name. The owner is server account 1.
+// Names stay as discovered when the server does not answer.
+func (adapter *PlexAdapter) applyServerAccountNames(ctx context.Context, endpoint Endpoint, accounts []RemoteAccount, numericIDs map[string]int) {
+	var response struct {
+		MediaContainer struct {
+			Accounts []struct {
+				ID   jsontext.Value `json:"id"`
+				Name string         `json:"name"`
+			} `json:"Account"`
+		} `json:"MediaContainer"`
+	}
+	if err := adapter.serverClient.getJSON(ctx, endpoint, "/accounts", &response); err != nil {
+		return
+	}
+	for _, serverAccount := range response.MediaContainer.Accounts {
+		if serverAccount.Name == "" {
+			continue
+		}
+		serverID := strings.Trim(string(serverAccount.ID), `"`)
+		if serverID == "1" {
+			accounts[0].Name = serverAccount.Name
+			continue
+		}
+		if index, known := numericIDs[serverID]; known && index != 0 {
+			accounts[index].Name = serverAccount.Name
+		}
+	}
+}
+
+// AccessibleLibraries lists the library sections the credential may read. A
+// shared or Plex Home account only sees the sections shared with it.
+func (adapter *PlexAdapter) AccessibleLibraries(ctx context.Context, endpoint Endpoint) ([]string, error) {
+	libraries, err := adapter.DiscoverLibraries(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	remoteIDs := make([]string, 0, len(libraries))
+	for _, library := range libraries {
+		remoteIDs = append(remoteIDs, library.RemoteID)
+	}
+	return remoteIDs, nil
 }
 
 func (adapter *PlexAdapter) DiscoverLibraries(ctx context.Context, endpoint Endpoint) ([]Library, error) {
@@ -517,13 +601,14 @@ func (adapter *PlexAdapter) ActiveSessions(ctx context.Context, request ActiveSe
 }
 
 func (adapter *PlexAdapter) ProvisionAccountCredential(ctx context.Context, request AccountCredentialRequest) (string, error) {
+	// A Plex Home profile without a PIN is switched to without one.
 	pin := strings.TrimSpace(request.PIN)
-	if len(pin) != 4 {
-		return "", errors.New("Plex PIN must contain exactly 4 digits")
+	if pin != "" && len(pin) != 4 {
+		return "", errPlexPINFormat
 	}
 	for _, value := range pin {
 		if value < '0' || value > '9' {
-			return "", errors.New("Plex PIN must contain exactly 4 digits")
+			return "", errPlexPINFormat
 		}
 	}
 	if request.ServerID == "" || request.AccountRemoteID == "" {
@@ -531,12 +616,15 @@ func (adapter *PlexAdapter) ProvisionAccountCredential(ctx context.Context, requ
 	}
 
 	cloudEndpoint := Endpoint{BaseURL: adapter.cloudURL, Token: request.Endpoint.Token}
-	query := url.Values{}
-	query.Set("pin", pin)
 	var switched struct {
 		AuthToken string `json:"authToken"`
 	}
-	requestPath := "/api/v2/home/users/" + url.PathEscape(request.AccountRemoteID) + "/switch?" + query.Encode()
+	requestPath := "/api/v2/home/users/" + url.PathEscape(request.AccountRemoteID) + "/switch"
+	if pin != "" {
+		query := url.Values{}
+		query.Set("pin", pin)
+		requestPath += "?" + query.Encode()
+	}
 	if err := adapter.cloudClient.postJSON(ctx, cloudEndpoint, requestPath, &switched); err != nil {
 		return "", fmt.Errorf("switch Plex Home user: %w", err)
 	}
@@ -561,11 +649,18 @@ func (adapter *PlexAdapter) ProvisionAccountCredential(ctx context.Context, requ
 	return "", errors.New("Plex did not return an account credential for this server")
 }
 
+// plexSharedAccount is an account from the plex.tv share listing together with
+// the numeric plex.tv ID that the media server also uses for it.
+type plexSharedAccount struct {
+	account   RemoteAccount
+	numericID string
+}
+
 func (adapter *PlexAdapter) discoverExternalAccounts(
 	ctx context.Context,
 	endpoint Endpoint,
 	serverID string,
-) ([]RemoteAccount, error) {
+) ([]plexSharedAccount, error) {
 	var users struct {
 		Users []struct {
 			ID       string `xml:"id,attr"`
@@ -591,7 +686,7 @@ func (adapter *PlexAdapter) discoverExternalAccounts(
 	for _, share := range shares.Servers {
 		tokens[share.UserID] = share.AccessToken
 	}
-	accounts := make([]RemoteAccount, 0, len(users.Users))
+	accounts := make([]plexSharedAccount, 0, len(users.Users))
 	for _, user := range users.Users {
 		remoteID := firstNonEmpty(user.UUID, user.ID)
 		if remoteID == "" {
@@ -602,15 +697,17 @@ func (adapter *PlexAdapter) discoverExternalAccounts(
 		if token != "" {
 			state = CredentialAccount
 		}
-		accounts = append(accounts, RemoteAccount{
+		accounts = append(accounts, plexSharedAccount{numericID: firstNonEmpty(user.ID), account: RemoteAccount{
 			RemoteID:        remoteID,
 			Name:            firstNonEmpty(user.Title, user.Username, user.Email, remoteID),
 			CredentialState: state,
 			Token:           token,
-		})
+		}})
 	}
 	return accounts, nil
 }
+
+var errPlexPINFormat = errors.New("Plex PIN must contain exactly 4 digits, or be empty for a profile without a PIN")
 
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
@@ -619,19 +716,4 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func mergeAccounts(existing, additions []RemoteAccount) []RemoteAccount {
-	seen := make(map[string]struct{}, len(existing))
-	for _, account := range existing {
-		seen[account.RemoteID] = struct{}{}
-	}
-	for _, account := range additions {
-		if _, ok := seen[account.RemoteID]; ok {
-			continue
-		}
-		existing = append(existing, account)
-		seen[account.RemoteID] = struct{}{}
-	}
-	return existing
 }

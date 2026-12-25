@@ -29,7 +29,11 @@ const (
 
 var (
 	ErrUnauthorized = errors.New("provider rejected the credential")
-	ErrNotFound     = errors.New("provider item not found")
+	// ErrForbidden means the credential is valid but may not use the requested
+	// resource, such as a Plex library that is not shared with the account. It
+	// matches ErrUnauthorized so callers that only know that error keep working.
+	ErrForbidden = fmt.Errorf("%w for this resource", ErrUnauthorized)
+	ErrNotFound  = errors.New("provider item not found")
 )
 
 type Endpoint struct {
@@ -200,6 +204,13 @@ type IncrementalPlaybackReader interface {
 	SupportsAccountWidePoll() bool
 }
 
+// AccountLibraryReader lists the libraries one account credential may read.
+// Providers that share libraries per account implement it so scans and polls
+// skip the libraries an account was not given instead of failing on them.
+type AccountLibraryReader interface {
+	AccessibleLibraries(context.Context, Endpoint) ([]string, error)
+}
+
 type StateWriter interface {
 	WritePlaybackState(context.Context, StateWriteRequest) error
 }
@@ -276,6 +287,15 @@ func (registry *Registry) IncrementalPlaybackReader(kind Kind) (IncrementalPlayb
 		return nil, false
 	}
 	reader, ok := adapter.(IncrementalPlaybackReader)
+	return reader, ok
+}
+
+func (registry *Registry) AccountLibraryReader(kind Kind) (AccountLibraryReader, bool) {
+	adapter, err := registry.Adapter(kind)
+	if err != nil {
+		return nil, false
+	}
+	reader, ok := adapter.(AccountLibraryReader)
 	return reader, ok
 }
 

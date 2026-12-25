@@ -118,8 +118,11 @@ func (client providerClient) do(
 		return fmt.Errorf("contact %s server: %w", client.kind, err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+	if response.StatusCode == http.StatusUnauthorized {
 		return ErrUnauthorized
+	}
+	if response.StatusCode == http.StatusForbidden {
+		return ErrForbidden
 	}
 	if response.StatusCode == http.StatusNotFound {
 		return fmt.Errorf("%s returned HTTP %d: %w", client.kind, response.StatusCode, ErrNotFound)
@@ -182,8 +185,11 @@ func (client providerClient) sendJSON(ctx context.Context, method string, endpoi
 		return fmt.Errorf("contact %s server: %w", client.kind, err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+	if response.StatusCode == http.StatusUnauthorized {
 		return ErrUnauthorized
+	}
+	if response.StatusCode == http.StatusForbidden {
+		return ErrForbidden
 	}
 	if response.StatusCode == http.StatusNotFound {
 		return fmt.Errorf("%s returned HTTP %d: %w", client.kind, response.StatusCode, ErrNotFound)

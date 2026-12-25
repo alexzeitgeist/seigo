@@ -366,7 +366,7 @@ func (adapter *MediaBrowserAdapter) WritePlaybackState(ctx context.Context, requ
 	case PlaybackWatched:
 		query := url.Values{}
 		if !request.Playback.LastPlayedAt.IsZero() {
-			query.Set("DatePlayed", request.Playback.LastPlayedAt.UTC().Format(time.RFC3339))
+			query.Set("DatePlayed", request.Playback.LastPlayedAt.UTC().Format(adapter.datePlayedLayout()))
 		}
 		requestPath := base + "/PlayedItems/" + itemID
 		if encoded := query.Encode(); encoded != "" {
@@ -384,6 +384,15 @@ func (adapter *MediaBrowserAdapter) WritePlaybackState(ctx context.Context, requ
 	default:
 		return fmt.Errorf("unsupported playback status %q", request.Playback.Status)
 	}
+}
+
+// datePlayedLayout is the DatePlayed query format of the played-items route.
+// Jellyfin binds an ISO 8601 timestamp; Emby documents and parses yyyyMMddHHmmss.
+func (adapter *MediaBrowserAdapter) datePlayedLayout() string {
+	if adapter.client.kind == Emby {
+		return "20060102150405"
+	}
+	return time.RFC3339
 }
 
 func (adapter *MediaBrowserAdapter) ReadPlayback(ctx context.Context, request PlaybackReadRequest) (Playback, bool, error) {
