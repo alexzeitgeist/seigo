@@ -96,6 +96,13 @@ type Service struct {
 	retryScheduled   bool
 	failureCount     int
 	notificationHTTP *http.Client
+
+	// The deadlines are the times at which the scheduler will next start a
+	// poll, a full check, or a retry. A zero time means none is scheduled.
+	deadlineMu        sync.Mutex
+	pollDeadline      time.Time
+	reconcileDeadline time.Time
+	retryDeadline     time.Time
 }
 
 func NewService(
@@ -569,20 +576,50 @@ func (service *Service) updateRetry(failed, complete bool) {
 	service.retryMu.Unlock()
 
 	delay := retryDelays[min(attempt-1, len(retryDelays)-1)]
+	service.setDeadline(&service.retryDeadline, delay)
 	ctx := service.runtimeContext()
 	go func() {
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
+			service.setDeadline(&service.retryDeadline, 0)
 			return
 		case <-timer.C:
 			service.retryMu.Lock()
 			service.retryScheduled = false
 			service.retryMu.Unlock()
+			// Cleared before the retry starts: if it fails, the next retry sets it again.
+			service.setDeadline(&service.retryDeadline, 0)
 			service.Trigger(TriggerRetry)
 		}
 	}()
+}
+
+// setDeadline records that a scheduled check starts after the given wait, or
+// that none is scheduled when the wait is not positive.
+func (service *Service) setDeadline(deadline *time.Time, wait time.Duration) {
+	service.deadlineMu.Lock()
+	defer service.deadlineMu.Unlock()
+	if wait > 0 {
+		*deadline = service.now().UTC().Add(wait)
+	} else {
+		*deadline = time.Time{}
+	}
+}
+
+// nextScheduledCheck is the earliest time at which the scheduler will start a
+// check by itself. It is zero while the scheduler is not running.
+func (service *Service) nextScheduledCheck() time.Time {
+	service.deadlineMu.Lock()
+	defer service.deadlineMu.Unlock()
+	var next time.Time
+	for _, deadline := range []time.Time{service.pollDeadline, service.reconcileDeadline, service.retryDeadline} {
+		if !deadline.IsZero() && (next.IsZero() || deadline.Before(next)) {
+			next = deadline
+		}
+	}
+	return next
 }
 
 func (service *Service) notifyAfterRun(ctx context.Context, run Run, previous []Run) error {
@@ -660,19 +697,23 @@ func notificationResponse(settings NotificationSettings) NotificationSettingsRes
 
 func (service *Service) status(settings Settings, runs []Run) Status {
 	status := Status{State: "starting", Message: "Waiting for the first check."}
+	// The next check is when the scheduler's own timers fire. It does not move
+	// when a webhook or a person starts a check in between.
+	if next := service.nextScheduledCheck(); !next.IsZero() {
+		status.NextCheckAt = &next
+	}
 	if len(runs) == 0 {
 		return status
 	}
 	latest := runs[0]
 	lastCheck := latest.StartedAt
-	// The next scheduled check is the poll, or the full check when polling is off.
+	// Checks are due at the poll interval, or at the interval of the full
+	// check when polling is off.
 	checkInterval := settings.PollInterval
 	if checkInterval <= 0 {
 		checkInterval = settings.ReconcileInterval
 	}
-	nextCheck := latest.StartedAt.Add(checkInterval)
 	status.LastCheckAt = &lastCheck
-	status.NextCheckAt = &nextCheck
 	status.Failed = latest.Failed
 	status.Conflicts = latest.Conflicts
 	for _, run := range runs {
@@ -744,12 +785,23 @@ func (service *Service) schedule(ctx context.Context) {
 		service.logger.Error().Err(err).Msg("load automation settings")
 		return
 	}
-	// A timer armed for an hour is stopped again right away when polling is off.
+	// Both timers start stopped and are armed below; polling may be off.
 	pollTimer := time.NewTimer(time.Hour)
-	resetTimer(pollTimer, settings.PollInterval)
-	reconcileTimer := time.NewTimer(settings.ReconcileInterval)
+	reconcileTimer := time.NewTimer(time.Hour)
 	defer pollTimer.Stop()
 	defer reconcileTimer.Stop()
+	armPoll := func() {
+		resetTimer(pollTimer, settings.PollInterval)
+		service.setDeadline(&service.pollDeadline, settings.PollInterval)
+	}
+	armReconcile := func() {
+		resetTimer(reconcileTimer, settings.ReconcileInterval)
+		service.setDeadline(&service.reconcileDeadline, settings.ReconcileInterval)
+	}
+	armPoll()
+	armReconcile()
+	defer service.setDeadline(&service.pollDeadline, 0)
+	defer service.setDeadline(&service.reconcileDeadline, 0)
 	for {
 		select {
 		case <-ctx.Done():
@@ -760,14 +812,14 @@ func (service *Service) schedule(ctx context.Context) {
 				service.logger.Error().Err(err).Msg("reload automation settings")
 				continue
 			}
-			resetTimer(pollTimer, settings.PollInterval)
-			resetTimer(reconcileTimer, settings.ReconcileInterval)
+			armPoll()
+			armReconcile()
 		case <-pollTimer.C:
 			service.Trigger(TriggerPoll)
-			resetTimer(pollTimer, settings.PollInterval)
+			armPoll()
 		case <-reconcileTimer.C:
 			service.Trigger(TriggerReconcile)
-			reconcileTimer.Reset(settings.ReconcileInterval)
+			armReconcile()
 		}
 	}
 }

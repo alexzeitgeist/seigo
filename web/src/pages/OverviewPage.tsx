@@ -66,7 +66,7 @@ export function OverviewPage() {
           </div>
           <dl className="health-meta">
             <div><dt>Last check</dt><dd>{formatTime(data?.status.sync.last_check_at)}</dd></div>
-            <div><dt>Next check</dt><dd>{formatTime(data?.status.sync.next_check_at)}</dd></div>
+            <div title="When the scheduler starts its next check. A webhook or Sync now can start one sooner."><dt>Next check</dt><dd>{formatTime(data?.status.sync.next_check_at, "Not scheduled")}</dd></div>
           </dl>
         </section>
 
@@ -131,7 +131,7 @@ export function OverviewPage() {
 }
 
 
-function formatTime(value?: string) {
-  if (!value) return "Not yet";
+function formatTime(value?: string, missing = "Not yet") {
+  if (!value) return missing;
   return new Date(value).toLocaleString();
 }

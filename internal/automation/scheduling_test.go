@@ -72,12 +72,78 @@ func TestStatusFollowsFullCheckIntervalWhenPollingIsOff(t *testing.T) {
 	if status.State != "healthy" {
 		t.Fatalf("state = %q, want healthy 20 hours after a check that repeats every 12 hours", status.State)
 	}
-	if status.NextCheckAt == nil || !status.NextCheckAt.Equal(started.Add(12*time.Hour)) {
-		t.Fatalf("next check = %v, want the next full check", status.NextCheckAt)
+	if status.NextCheckAt != nil {
+		t.Fatalf("next check = %v, want none while the scheduler is not running", status.NextCheckAt)
 	}
 	status = service.status(settings, []Run{{State: "completed", StartedAt: now.Add(-37 * time.Hour)}})
 	if status.State != "degraded" {
 		t.Fatalf("state = %q, want degraded after three missed full checks", status.State)
+	}
+}
+
+func TestNextCheckIsTheSchedulersDeadline(t *testing.T) {
+	repository := newTestRepository()
+	repository.settings = Settings{PollInterval: PollDisabled, ReconcileInterval: 12 * time.Hour}
+	service := NewService(repository, &scheduleReconciler{}, nil, nil, zerolog.Nop())
+	now := time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)
+	var clock atomic.Int64
+	clock.Store(now.UnixNano())
+	service.now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	service.lifecycleCtx = ctx
+	go service.schedule(ctx)
+	nextCheck := func() *time.Time {
+		t.Helper()
+		status, err := service.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return status.NextCheckAt
+	}
+	waitFor := func(want time.Time, what string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if got := nextCheck(); got != nil && got.Equal(want) {
+				return
+			} else if time.Now().After(deadline) {
+				t.Fatalf("next check = %v, want %s at %s", got, what, want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	fullCheck := now.Add(12 * time.Hour)
+	waitFor(fullCheck, "the full check")
+
+	// Three hours later a webhook starts a check. The scheduled one stays where it is.
+	clock.Store(now.Add(3 * time.Hour).UnixNano())
+	if _, err := service.runAcquired(ctx, reconcileRequest{trigger: TriggerWebhook}); err != nil {
+		t.Fatal(err)
+	}
+	if got := nextCheck(); got == nil || !got.Equal(fullCheck) {
+		t.Fatalf("next check after a webhook run = %v, want it unchanged at %s", got, fullCheck)
+	}
+
+	// A failed check schedules a retry, which is then the next check.
+	service.updateRetry(true, true)
+	waitFor(now.Add(3*time.Hour+retryDelays[0]), "the retry")
+
+	// Saving the schedule restarts both timers from now.
+	clock.Store(now.Add(4 * time.Hour).UnixNano())
+	if _, err := service.UpdateSettings(ctx, Settings{PollInterval: 30 * time.Minute, ReconcileInterval: 6 * time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	service.setDeadline(&service.retryDeadline, 0)
+	waitFor(now.Add(4*time.Hour+30*time.Minute), "the poll")
+
+	cancel()
+	deadline := time.Now().Add(2 * time.Second)
+	for nextCheck() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("a stopped scheduler still reports a next check")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
