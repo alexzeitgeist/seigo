@@ -738,3 +738,35 @@ func TestHouseholdInitialSyncOnlyCountsConfirmedChanges(t *testing.T) {
 		t.Fatalf("Jellyfin m11 = %+v after the second apply", got)
 	}
 }
+
+func TestHouseholdInitialSyncFinishesAChangeItCouldNotConfirm(t *testing.T) {
+	model := newHousehold(t, smallHousehold)
+	ctx := t.Context()
+	const member = 1
+	model.plex.set(member, "m10", householdState{watched: true, lastPlayed: minutesAgo(600)})
+	if _, err := model.inventory.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	options := syncdomain.PreviewOptions{Strategy: syncdomain.StrategyMerge}
+	plan, err := model.sync.PreviewWith(ctx, model.personIDs[member], model.accountIDs[providers.Plex][member], options)
+	if err != nil || len(plan.Mutations) != 2 {
+		t.Fatalf("preview = %d mutations, %v; want the film for two servers", len(plan.Mutations), err)
+	}
+	// Emby applies its change, but cannot be read right after it.
+	model.emby.failReadAfterWrite.Store(true)
+	applied, err := model.sync.Apply(ctx, plan.ID)
+	if err != nil || applied.Status != syncdomain.PlanFailed || !model.emby.get(member, "m10").watched {
+		t.Fatalf("apply = %s, %v; want the plan unfinished with Emby changed", applied.Status, err)
+	}
+	// Applying the plan again finds the state in place. Nothing is sent, and
+	// the plan completes.
+	cost := model.measure(func() {
+		applied, err = model.sync.Apply(ctx, plan.ID)
+	})
+	if err != nil || applied.Status != syncdomain.PlanApplied {
+		t.Fatalf("second apply = %s, %v; want the plan applied", applied.Status, err)
+	}
+	if cost.providerWrites != 0 {
+		t.Fatalf("the second apply wrote %d times although both servers held the state", cost.providerWrites)
+	}
+}
