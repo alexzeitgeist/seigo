@@ -62,6 +62,6 @@ Initial setup is complete when Overview reports that automatic sync is working, 
 
 ## 8. Inspect activity
 
-Open **Activity** or select an event in Overview. Check titles identify manual, scheduled, startup, retry, full reconciliation, and webhook runs. Open a check to see its trigger, webhook account and item when available, scan scope, duration, compared account items, observations, changes sent, deferred active destinations, failures, and playback conflict results. If a webhook needed a full scan, the details explain why. Older checks show only the information saved at the time.
+Open **Activity** or select an event in Overview. Check titles identify manual, scheduled, startup, retry, full reconciliation, and webhook runs. Open a check to see its trigger, webhook account and item when available, scan scope, duration, compared account items, observations, changes sent, deferred destinations, failures, and playback conflict results. A destination is deferred while its item is being played there, or while its server is given time after not applying the last changes. If a webhook needed a full scan, the details explain why. Older checks show only the information saved at the time.
 
 Open a playback event to inspect its Person, account, server, playback position, and reason. Technical details retain the diagnostic text for troubleshooting.
