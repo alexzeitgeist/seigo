@@ -51,7 +51,7 @@ An item that a scan sees for the first time normally only sets a baseline, becau
 - "Unwatched" on a first-seen item never removes progress elsewhere.
 - A copy that the event did not name needs a play date of its own to compete. If two first-seen copies contradict each other within two minutes, `seigo` opens a conflict instead of choosing.
 
-Such events are kept in memory for 24 hours, until their item has been observed. A restart forgets them.
+Such events are kept in memory for 24 hours, until their item has been observed. A restart forgets them, and an event that arrives while a scan is already reading the new title can come too late. Both cases are described under [Known limitations](fork.md#known-limitations).
 
 By default the first progress event of an item waits up to one minute, and repeated arrivals adjust the window to twice their average interval, between 30 seconds and two minutes from the first event. Set `SEIGO_PROGRESS_INTERVAL` to collect progress events for a fixed time instead, such as `10m`, or to `off` to ignore them. Pause, stop, watched, and manual watch-state changes always process immediately and flush pending progress for that item. Each refresh reads the provider's current state, not an earlier webhook position.
 

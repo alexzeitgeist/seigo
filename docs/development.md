@@ -46,7 +46,11 @@ frontend and backend checks pass. Run only the checks with
 on shared storage, six People, and Plex Home members who each see different
 libraries. It drives the real provider adapters against fake servers and asserts
 what reaches which account, how many requests a webhook costs, and that a quiet
-poll writes nothing. `internal/automation/testdata/webhooks.jsonl` holds the
+poll writes nothing. `internal/sync/household_safety_test.go` uses the same
+model for what must hold when something goes wrong: a server that accepts a
+write without applying it, an item that a person changed before seigo could
+write to it, and an event for media that is not scanned yet.
+`internal/automation/testdata/webhooks.jsonl` holds the
 structure of webhook payloads recorded from real servers, with all values
 replaced; `TestRecordedWebhookShapesAreRouted` pins how each one is handled.
 

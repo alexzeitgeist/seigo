@@ -54,9 +54,40 @@ docker build --target test .    # the household and fixture tests guard the chan
 ```
 
 The changes touch the provider adapters, the scan and poll loops, the webhook
-parser and scheduler, and the propagation step. They add no migration.
+parser and scheduler, and the propagation step. They add no migration, so a
+database moves between this fork and upstream in both directions. When upstream
+adds a migration, an upgrade is one-way: back up the database and the key
+first, as [Upgrade and rollback](upgrade.md) describes.
 
-Two things are kept in memory only and start empty after a restart: the
-playback events that wait for their item or its copies to be scanned (24 hours
-at most), and the count of changes that a server did not apply. A restart
-begins with a full check, which compares every item again.
+After a rebase, conflicts are most likely in `internal/sync/steady.go`,
+`internal/sync/propagation.go`, `internal/automation/service.go` and
+`internal/providers/plex.go`, where this fork changes the most. The tests to
+watch are the household tests in `internal/sync/` and
+`TestRecordedWebhookShapesAreRouted`; [Development](development.md#checks-and-builds)
+describes them.
+
+## Known limitations
+
+Both concern a playback event for media that seigo has not scanned yet
+([Provider notes](providers.md#webhooks) describe how such an event is carried
+on). They are accepted as they are.
+
+**Remembered events do not survive a restart.** An event for media that is not
+scanned yet is kept in memory until a scan has seen its title, for 24 hours at
+most. If seigo restarts in between, the full check after the restart records
+the title's state as a baseline, as it does for any media it sees for the
+first time. The count of changes that a server did not apply is kept in memory
+as well; a restart only means that such a change is sent again at once.
+
+**An event can lose against a scan that is already running.** A scan and an
+event are handled one after the other. If a scan reads a new title after the
+person's action, and the event for that action arrives while this scan is
+still running or a moment after it, the scan has already recorded the new
+state as a baseline. The event then finds nothing changed. This takes an
+action on media that was added minutes ago, falling into the few seconds of a
+scan; the scan that follows new media by two minutes is the likely one.
+
+In both cases the action stays where it was taken and is not carried to the
+other servers. Nothing is overwritten or removed. The servers agree again as
+soon as the same Person plays or marks that title on any of them, because
+that is a change of a known item and is synchronized normally.
