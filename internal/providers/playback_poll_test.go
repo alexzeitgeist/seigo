@@ -136,7 +136,12 @@ func TestMediaBrowserAdapterReadsLightweightAndActivePlayback(t *testing.T) {
 				query := request.URL.Query()
 				switch request.URL.Path {
 				case "/Users/user-1/Items":
-					if query.Get("IncludeItemTypes") != "Movie,Episode" || query.Get("Fields") != "" || query.Get("EnableTotalRecordCount") != "false" {
+					// Emby is asked for the play date, which it leaves out of a list otherwise.
+					wantFields := ""
+					if kind == Emby {
+						wantFields = "UserDataLastPlayedDate"
+					}
+					if query.Get("IncludeItemTypes") != "Movie,Episode" || query.Get("Fields") != wantFields || query.Get("EnableTotalRecordCount") != "false" {
 						t.Errorf("lightweight query = %s", request.URL.RawQuery)
 					}
 					switch query.Get("Filters") {

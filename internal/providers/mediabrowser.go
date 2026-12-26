@@ -174,7 +174,7 @@ func (adapter *MediaBrowserAdapter) ReadInventory(ctx context.Context, request I
 		query.Set("ParentId", request.LibraryRemoteID)
 		query.Set("Recursive", "true")
 		query.Set("IncludeItemTypes", "Movie,Series,Episode")
-		query.Set("Fields", "ProviderIds,Path,ProductionYear,SeriesId,SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks")
+		query.Set("Fields", adapter.listFields("ProviderIds,Path,ProductionYear,SeriesId,SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks"))
 		query.Set("EnableImages", "false")
 		query.Set("EnableUserData", "true")
 		if start > 0 && totalRecordCount > 0 {
@@ -306,6 +306,9 @@ func (adapter *MediaBrowserAdapter) ReadRecentWatched(ctx context.Context, reque
 	query.Set("Filters", "IsPlayed")
 	query.Set("SortBy", "DatePlayed")
 	query.Set("SortOrder", "Descending")
+	if fields := adapter.listFields(""); fields != "" {
+		query.Set("Fields", fields)
+	}
 	query.Set("EnableImages", "false")
 	query.Set("EnableUserData", "true")
 	query.Set("EnableTotalRecordCount", "true")
@@ -370,6 +373,9 @@ func (adapter *MediaBrowserAdapter) readPlaybackPages(
 		if filter != "" {
 			query.Set("Filters", filter)
 		}
+		if fields := adapter.listFields(""); fields != "" {
+			query.Set("Fields", fields)
+		}
 		query.Set("EnableImages", "false")
 		query.Set("EnableUserData", "true")
 		query.Set("EnableTotalRecordCount", "false")
@@ -390,6 +396,25 @@ func (adapter *MediaBrowserAdapter) readPlaybackPages(
 		}
 	}
 	return nil
+}
+
+// embyPlayDateField makes Emby include the last play date in the user data of
+// a list.
+const embyPlayDateField = "UserDataLastPlayedDate"
+
+// listFields returns the Fields value for an item list. Emby leaves the last
+// play date out of the user data of a list unless it is asked for; a single
+// item always has it, and so has every Jellyfin response. Without the date an
+// action that a scan finds can only be dated by the scan, which makes it look
+// newer than an action taken later on another server.
+func (adapter *MediaBrowserAdapter) listFields(fields string) string {
+	if adapter.client.kind != Emby {
+		return fields
+	}
+	if fields == "" {
+		return embyPlayDateField
+	}
+	return fields + "," + embyPlayDateField
 }
 
 func mediaBrowserPlayback(runTimeTicks int64, played bool, positionTicks int64, lastPlayedDate string) Playback {
