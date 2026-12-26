@@ -6,36 +6,37 @@ APIs.
 
 ## Docker
 
-Tagged releases publish `ghcr.io/nuxencs/seigo` for Linux AMD64 and ARM64. Use
-`latest` for the newest stable release, or pin a specific version without the
-leading `v`, such as `ghcr.io/nuxencs/seigo:0.1.0`.
+The `downstream` branch is distributed as source. Clone it and
+[build the image](#build-the-docker-image) before starting a container.
+The [quick start](../README.md#quick-start) includes the complete sequence.
 
-Run the image with a persistent named volume:
+Run the local image with a persistent named volume.
 
 ```sh
 docker run -d \
   --name seigo \
   --restart unless-stopped \
-  -p 7346:7346 \
+  -p 127.0.0.1:7346:7346 \
   -v seigo-data:/data \
-  ghcr.io/nuxencs/seigo:latest
+  seigo:downstream
 ```
 
-Open [http://localhost:7346](http://localhost:7346), or use your Docker host's address
-from another computer. Continue with [First setup](first-setup.md).
+Open [http://localhost:7346](http://localhost:7346) on the Docker host. Continue
+with [First setup](first-setup.md).
 
 ### Docker Compose
 
-Create `compose.yaml`:
+Create `compose.yaml` in the root of your `downstream` checkout.
 
 ```yaml
 services:
   seigo:
-    image: ghcr.io/nuxencs/seigo:latest
+    build: .
+    image: seigo:downstream
     container_name: seigo
     restart: unless-stopped
     ports:
-      - "7346:7346"
+      - "127.0.0.1:7346:7346"
     volumes:
       - seigo-data:/data
 
@@ -43,7 +44,7 @@ volumes:
   seigo-data:
 ```
 
-Start it with `docker compose up -d`.
+Build and start it with `docker compose up -d --build`.
 
 The container runs as an unprivileged user. The named volume receives the correct
 ownership on first use. If you use a host directory instead, it must be writable
@@ -54,25 +55,24 @@ replace the container. See [Backup and restore](backup-restore.md).
 
 ### Build the Docker image
 
-To build from a source checkout instead of pulling a release image:
+Run this in the root of the checkout.
 
 ```sh
-docker build -t seigo:local \
+docker build -t seigo:downstream \
   --build-arg VERSION="$(git describe --tags --always --dirty)" \
   --build-arg COMMIT="$(git rev-parse HEAD)" .
 ```
-
-Then run `seigo:local` in place of `ghcr.io/nuxencs/seigo:latest`.
 
 The build checks the application before it produces the image: it lints and tests
 the frontend, then runs `go vet` and the backend tests against SQLite and a
 PostgreSQL server that only exists during the build. A failing check fails the
 build. Add `--build-arg RUN_TESTS=0` to skip the checks.
 
-## Release binary
+## Upstream release binary
 
-Download the archive for your system from
-[GitHub Releases](https://github.com/nuxencs/seigo/releases).
+The binaries on [upstream GitHub Releases](https://github.com/nuxencs/seigo/releases)
+contain upstream Seigo. For this fork's features, build the executable from
+the `downstream` checkout as described below.
 
 | System | Architectures | Archive |
 | --- | --- | --- |
@@ -109,6 +109,10 @@ Start the executable with `.\seigo.exe`.
 For frontend development and tests, see [Development](development.md).
 
 ## Network and HTTPS
+
+The examples bind the published Docker port to the host's loopback interface.
+If another machine sends webhooks, configure a reachable HTTPS reverse proxy
+or bind the port to an appropriate trusted network interface.
 
 Standalone binaries listen on `127.0.0.1:7346` by default. To allow access from
 other computers, set `SEIGO_ADDR=0.0.0.0:7346`. The Docker image already uses this

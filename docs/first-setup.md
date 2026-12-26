@@ -2,7 +2,7 @@
 
 ## 1. Start seigo
 
-Use the Docker image or a release binary. Open the configured HTTP address. When a reverse proxy terminates HTTPS, set `SEIGO_COOKIE_SECURE=true`.
+Use an image or executable built from the `downstream` branch. Open the configured HTTP address. When a reverse proxy terminates HTTPS, set `SEIGO_COOKIE_SECURE=true`.
 
 ## 2. Create the administrator
 

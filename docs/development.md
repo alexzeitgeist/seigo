@@ -76,7 +76,7 @@ has not done so yet.
 
 The repository contains two GitHub Actions workflows:
 
-- **CI** runs on pull requests and pushes to `main`. It installs dependencies,
+- **CI** runs on pull requests and pushes to `main` or `downstream`. It installs dependencies,
   checks the frontend, runs backend tests with SQLite and PostgreSQL, runs static
   analysis, and builds the Docker image without publishing it.
 - **Release** runs when a `v*` tag is pushed. GoReleaser publishes archives and
