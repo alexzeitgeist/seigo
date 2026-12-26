@@ -597,12 +597,13 @@ func (service *Service) updateRetry(failed, complete bool) {
 }
 
 // setDeadline records that a scheduled check starts after the given wait, or
-// that none is scheduled when the wait is not positive.
+// that none is scheduled when the wait is not positive. The time is kept to
+// the second, like the other times of the status.
 func (service *Service) setDeadline(deadline *time.Time, wait time.Duration) {
 	service.deadlineMu.Lock()
 	defer service.deadlineMu.Unlock()
 	if wait > 0 {
-		*deadline = service.now().UTC().Add(wait)
+		*deadline = service.now().UTC().Add(wait).Truncate(time.Second)
 	} else {
 		*deadline = time.Time{}
 	}

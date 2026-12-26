@@ -88,7 +88,8 @@ func TestNextCheckIsTheSchedulersDeadline(t *testing.T) {
 	now := time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)
 	var clock atomic.Int64
 	clock.Store(now.UnixNano())
-	service.now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
+	// The clock runs a fraction of a second ahead; the status reports whole seconds.
+	service.now = func() time.Time { return time.Unix(0, clock.Load()).UTC().Add(222637283 * time.Nanosecond) }
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	service.lifecycleCtx = ctx
