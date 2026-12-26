@@ -211,8 +211,9 @@ func TestReconcilePollPropagatesChangesRetriesActiveAndTracksConflicts(t *testin
 	if err != nil {
 		t.Fatalf("ReconcilePoll(unwatch) error = %v", err)
 	}
-	// One single read finds the unwatch on the source, one confirms the write on the destination.
-	if report.ScanMode != "poll" || report.Writes != 1 || adapter.fullReads.Load() != 0 || adapter.singleReads.Load() != 2 {
+	// One single read finds the unwatch on the source. Two frame the write on
+	// the destination: one before it, one to confirm it.
+	if report.ScanMode != "poll" || report.Writes != 1 || adapter.fullReads.Load() != 0 || adapter.singleReads.Load() != 3 {
 		t.Fatalf("unwatch ReconcilePoll = %+v, fullReads=%d singleReads=%d", report, adapter.fullReads.Load(), adapter.singleReads.Load())
 	}
 	adapter.mu.Lock()

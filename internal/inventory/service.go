@@ -21,6 +21,9 @@ import (
 var (
 	ErrCandidateNotFound = errors.New("match candidate not found")
 	ErrScanInProgress    = errors.New("inventory scan is already in progress")
+	// ErrPlaybackReadUnsupported means the provider cannot read one item's
+	// playback, so a write to it cannot be checked.
+	ErrPlaybackReadUnsupported = errors.New("provider does not support reading one item's playback")
 )
 
 type Repository interface {
@@ -196,40 +199,8 @@ func (service *Service) RefreshPlayback(ctx context.Context, request PlaybackRef
 	if err != nil {
 		return result, err
 	}
-	var selectedConnection *connections.Connection
-	for index := range connectionList {
-		if connectionList[index].ID == request.ConnectionID {
-			selectedConnection = &connectionList[index]
-			break
-		}
-	}
-	result.Reason = "connection_not_found"
-	if selectedConnection == nil {
-		return result, nil
-	}
-	result.ProviderKind = selectedConnection.Kind
-	var selectedAccount *connections.RemoteAccount
-	for index := range selectedConnection.Accounts {
-		account := &selectedConnection.Accounts[index]
-		if request.AccountRemoteID != "" && account.RemoteID == request.AccountRemoteID {
-			selectedAccount = account
-			break
-		}
-	}
-	if selectedAccount == nil && request.AccountName != "" {
-		for index := range selectedConnection.Accounts {
-			account := &selectedConnection.Accounts[index]
-			if !strings.EqualFold(account.Name, request.AccountName) {
-				continue
-			}
-			if selectedAccount != nil {
-				result.Reason = "ambiguous_account"
-				return result, nil
-			}
-			selectedAccount = account
-		}
-	}
-	result.Reason = "account_not_found"
+	selectedAccount, kind, reason := selectAccount(connectionList, request)
+	result.ProviderKind, result.Reason = kind, reason
 	if selectedAccount == nil {
 		return result, nil
 	}
@@ -266,6 +237,99 @@ func (service *Service) RefreshPlayback(ctx context.Context, request PlaybackRef
 		result.CanonicalID = canonicalID
 	}
 	return result, err
+}
+
+// ReadBackPlayback reads one item of one account from its server and stores
+// the state the server reports. It is used around a write: before it, to see
+// that the item still holds the state a decision was based on, and after it,
+// to see that the server applied the change. found is false when the server
+// or the inventory no longer has the item.
+func (service *Service) ReadBackPlayback(
+	ctx context.Context,
+	connection connections.Connection,
+	account connections.RemoteAccount,
+	endpoint providers.Endpoint,
+	remoteItemID string,
+) (playback providers.Playback, found bool, err error) {
+	reader, err := service.providers.PlaybackReader(connection.Kind)
+	if err != nil {
+		return providers.Playback{}, false, fmt.Errorf("%w: %v", ErrPlaybackReadUnsupported, err)
+	}
+	playback, found, err = reader.ReadPlayback(ctx, providers.PlaybackReadRequest{
+		Endpoint: endpoint, AccountRemoteID: account.RemoteID, RemoteItemID: remoteItemID,
+	})
+	if err != nil || !found {
+		return providers.Playback{}, false, err
+	}
+	found, err = service.repository.UpdateAccountPlayback(ctx, account.ID, connection.ID, remoteItemID, playback)
+	return playback, found, err
+}
+
+// LocatePlayback finds the stored account item that a playback event names,
+// without asking the server. Updated is true when the item is in the
+// inventory; CanonicalID is empty while it has no match on another server.
+func (service *Service) LocatePlayback(ctx context.Context, request PlaybackRefreshRequest) (PlaybackRefreshResult, error) {
+	result := PlaybackRefreshResult{Reason: "incomplete_hint"}
+	if request.ConnectionID == "" || request.RemoteItemID == "" {
+		return result, nil
+	}
+	connectionList, err := service.connections.List(ctx)
+	if err != nil {
+		return result, err
+	}
+	account, kind, reason := selectAccount(connectionList, request)
+	result.ProviderKind, result.Reason = kind, reason
+	if account == nil {
+		return result, nil
+	}
+	result.Reason = "item_not_in_inventory"
+	result.AccountItemID, result.PersonID, result.CanonicalID, err = service.repository.PlaybackRefreshTarget(ctx, account.ID, request.ConnectionID, request.RemoteItemID)
+	if err != nil {
+		return result, err
+	}
+	if result.AccountItemID != "" {
+		result.Updated, result.Reason = true, "located"
+	}
+	return result, nil
+}
+
+// selectAccount finds the account a playback event names, by ID or else by
+// its unique name on that connection. The reason explains a missing account.
+func selectAccount(connectionList []connections.Connection, request PlaybackRefreshRequest) (*connections.RemoteAccount, providers.Kind, string) {
+	var selectedConnection *connections.Connection
+	for index := range connectionList {
+		if connectionList[index].ID == request.ConnectionID {
+			selectedConnection = &connectionList[index]
+			break
+		}
+	}
+	if selectedConnection == nil {
+		return nil, "", "connection_not_found"
+	}
+	var selectedAccount *connections.RemoteAccount
+	for index := range selectedConnection.Accounts {
+		account := &selectedConnection.Accounts[index]
+		if request.AccountRemoteID != "" && account.RemoteID == request.AccountRemoteID {
+			selectedAccount = account
+			break
+		}
+	}
+	if selectedAccount == nil && request.AccountName != "" {
+		for index := range selectedConnection.Accounts {
+			account := &selectedConnection.Accounts[index]
+			if !strings.EqualFold(account.Name, request.AccountName) {
+				continue
+			}
+			if selectedAccount != nil {
+				return nil, selectedConnection.Kind, "ambiguous_account"
+			}
+			selectedAccount = account
+		}
+	}
+	if selectedAccount == nil {
+		return nil, selectedConnection.Kind, "account_not_found"
+	}
+	return selectedAccount, selectedConnection.Kind, ""
 }
 
 func (service *Service) RecentConflicts(ctx context.Context, limit int) ([]Candidate, error) {

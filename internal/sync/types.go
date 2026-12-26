@@ -119,6 +119,17 @@ type ReconcileReport struct {
 	Failed            int                   `json:"failed"`
 	Conflicts         int                   `json:"conflicts"`
 	Issues            []inventory.ScanIssue `json:"issues,omitempty"`
+	// stale lists groups with a destination that turned out to hold a state
+	// nobody had observed. They are evaluated again within the same run.
+	stale []inventory.PlaybackGroupKey
+}
+
+// UnfinishedPropagation is a write that failed or was deferred, with the
+// state it was meant to bring to its destination.
+type UnfinishedPropagation struct {
+	Key           string
+	DestinationID string
+	Wanted        providers.Playback
 }
 
 type PlaybackRefreshHint struct {

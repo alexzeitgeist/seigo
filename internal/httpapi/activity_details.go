@@ -32,7 +32,9 @@ func runActivity(run automation.Run) activityItem {
 		result += ", " + activityCount(run.Failed, "failure")
 	}
 	if run.Active > 0 {
-		result += ", " + activityCount(run.Active, "active destination") + " deferred"
+		// Deferred: the item is being played there, or its server did not apply
+		// the last changes and is asked again later.
+		result += ", " + activityCount(run.Active, "destination") + " deferred"
 	}
 	detail := strings.Join(nonEmptyStrings(webhookEventLabel(context.Event), context.ConnectionName, result), " · ")
 	facts := []activityFact{{"Started by", triggerReason(run.Trigger)}}
@@ -62,7 +64,7 @@ func runActivity(run automation.Run) activityItem {
 		facts = append(facts, activityFact{"Full scan reason", fallbackLabel(context.FallbackReason)})
 	}
 	if run.State != "running" {
-		facts = append(facts, activityFact{"Playback observations", fmt.Sprint(run.Observed)}, activityFact{"Changes sent", fmt.Sprint(run.Writes)}, activityFact{"Active destinations deferred", fmt.Sprint(run.Active)}, activityFact{"Failures", fmt.Sprint(run.Failed)}, activityFact{"Open playback conflicts", fmt.Sprint(run.Conflicts)})
+		facts = append(facts, activityFact{"Playback observations", fmt.Sprint(run.Observed)}, activityFact{"Changes sent", fmt.Sprint(run.Writes)}, activityFact{"Destinations deferred", fmt.Sprint(run.Active)}, activityFact{"Failures", fmt.Sprint(run.Failed)}, activityFact{"Open playback conflicts", fmt.Sprint(run.Conflicts)})
 		if context.ScanMode != "" {
 			facts = append(facts, activityFact{"Conflict results", fmt.Sprintf("%d new, %d existing, %d resolved", context.NewConflicts, context.ExistingConflicts, context.ResolvedConflicts)})
 		}

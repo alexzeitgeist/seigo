@@ -29,7 +29,13 @@ type writeBenchmarkAdapter struct {
 }
 
 func (adapter *writeBenchmarkAdapter) WritePlaybackState(ctx context.Context, request providers.StateWriteRequest) error {
-	return adapter.writer.WritePlaybackState(ctx, request)
+	if err := adapter.writer.WritePlaybackState(ctx, request); err != nil {
+		return err
+	}
+	// The reads that frame a write are answered from memory, so only the
+	// write itself reaches the measured server.
+	adapter.remember(request)
+	return nil
 }
 
 func (adapter *writeBenchmarkAdapter) ActiveSessions(ctx context.Context, request providers.ActiveSessionRequest) ([]providers.ActiveSession, error) {

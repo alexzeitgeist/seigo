@@ -440,9 +440,10 @@ func TestHouseholdStaysInSyncThroughWebhooksAlone(t *testing.T) {
 		if got := model.emby.get(1, "m5").lastPlayed; got != playedAt {
 			t.Errorf("Emby play date = %d, want Jellyfin's %d", got, playedAt)
 		}
-		// Read the item, list sessions on two servers, write twice, read both back.
-		if cost.providerWrites != 2 || cost.requests > 8 {
-			t.Fatalf("one webhook cost %d requests and %d writes; want 2 writes within 8 requests", cost.requests, cost.providerWrites)
+		// Read the item; then for each of the two other servers list its
+		// sessions, read the destination, write, and read it back.
+		if cost.providerWrites != 2 || cost.requests > 9 {
+			t.Fatalf("one webhook cost %d requests and %d writes; want 2 writes within 9 requests", cost.requests, cost.providerWrites)
 		}
 	})
 

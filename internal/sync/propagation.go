@@ -110,7 +110,8 @@ func (run *propagationRun) prefetchSessions(ctx context.Context, winner Observat
 	for _, destination := range items {
 		if destination.RemoteAccountID == winner.RemoteAccountID ||
 			(destination.MatchStatus != inventory.MatchAutomatic && destination.MatchStatus != inventory.MatchManual) ||
-			playbackEqual(destination.Playback, winner.Playback) || !run.markSessionPrefetched(destination.ConnectionID) {
+			playbackEqual(destination.Playback, winner.Playback) || run.service.writePaused(destination.ID) ||
+			!run.markSessionPrefetched(destination.ConnectionID) {
 			continue
 		}
 		connectionID := destination.ConnectionID
@@ -166,6 +167,7 @@ func (run *propagationRun) propagateBatches(ctx context.Context, batches []propa
 		report.Active += results[index].Active
 		report.Failed += results[index].Failed
 		report.Issues = append(report.Issues, results[index].Issues...)
+		report.stale = append(report.stale, results[index].stale...)
 		if firstErr == nil && errorsByDestination[index] != nil {
 			firstErr = errorsByDestination[index]
 		}
@@ -191,6 +193,21 @@ func (run *propagationRun) parallel(count int, operation func(int)) {
 	group.Wait()
 }
 
+// propagateDestination brings one destination to the winner's state. The
+// write is framed by two reads of the destination:
+//
+// Before the write, the destination must still hold the state the decision
+// was based on. If a person changed it in the meantime and no event or scan
+// has shown that change yet, writing would replace an action that was never
+// weighed against the winner. The destination is then left alone and its
+// group is reported as stale, so the caller evaluates it again with the new
+// state.
+//
+// After the write, the destination must hold the written state. A server can
+// accept a request and not apply it. Only a confirmed write is recorded as
+// succeeded; anything else is recorded as failed and is tried again by the
+// next run, like a request that the server refused. A destination that keeps
+// accepting changes without applying them is tried again after growing pauses.
 func (run *propagationRun) propagateDestination(ctx context.Context, winner Observation, destination inventory.PlaybackItem) (ReconcileReport, error) {
 	report := ReconcileReport{}
 	key := id.Derive("propagation", winner.ID, destination.ID)
@@ -205,11 +222,22 @@ func (run *propagationRun) propagateDestination(ctx context.Context, winner Obse
 	if access.account.SyncDirection == connections.SendOnly {
 		return report, nil
 	}
+	now := run.service.now().UTC()
+	if run.service.writePaused(destination.ID) {
+		// The record keeps the group among the unfinished ones, so that a
+		// later run comes back to it. One record is enough for the whole pause.
+		if state == "" {
+			if err := run.service.repository.SavePropagation(ctx, key, winner, destination.ID, "active", "Waiting to try again: the server did not apply the last changes", now, nil); err != nil {
+				return report, err
+			}
+		}
+		report.Active = 1
+		return report, nil
+	}
 	sessions, err := run.activeSessions(ctx, access.connection.ID, access.connection.Kind)
 	if err != nil {
 		return propagationFailure(destination, fmt.Errorf("read active %s sessions: %w", access.connection.Kind, err)), nil
 	}
-	now := run.service.now().UTC()
 	if activeSessionMatches(access.connection.Kind, sessions, access.account, destination.RemoteID) {
 		if err := run.service.repository.SavePropagation(ctx, key, winner, destination.ID, "active", "Destination item is in an active session", now, nil); err != nil {
 			return report, err
@@ -217,6 +245,47 @@ func (run *propagationRun) propagateDestination(ctx context.Context, winner Obse
 		report.Active = 1
 		return report, nil
 	}
+	fail := func(cause error, outbound *Observation) (ReconcileReport, error) {
+		if saveErr := run.service.repository.SavePropagation(ctx, key, winner, destination.ID, "failed", cause.Error(), run.service.now().UTC(), outbound); saveErr != nil {
+			return report, saveErr
+		}
+		return propagationFailure(destination, cause), nil
+	}
+	outbound := func(at time.Time) Observation {
+		fingerprint := id.Derive("outbound-observation", key)
+		return Observation{
+			ID: id.Derive("observation", fingerprint), PersonID: winner.PersonID, CanonicalID: winner.CanonicalID,
+			AccountItemID: destination.ID, RemoteAccountID: destination.RemoteAccountID, ProviderKind: destination.ProviderKind,
+			EventKind: "outbound", Playback: winner.Playback, ObservedAt: at, ActionAt: at,
+			TimeQuality: "outbound", ExplicitAction: false, Provenance: "propagated from observation " + winner.ID,
+			Fingerprint: fingerprint,
+		}
+	}
+
+	before, verdict, err := run.checkBeforeWrite(ctx, access, destination.RemoteID, destination.Playback, winner.Playback)
+	switch verdict {
+	case destinationUnreadable:
+		return fail(err, nil)
+	case destinationChanged:
+		logger := logging.FromContext(ctx, run.service.logger)
+		logger.Info().
+			Str("connection_id", access.connection.ID).Str("provider", string(access.connection.Kind)).
+			Str("expected", string(destination.Playback.Status)).Str("found", string(before.Status)).
+			Msg("destination changed since it was last read; not overwriting it")
+		if err := run.service.repository.SavePropagation(ctx, key, winner, destination.ID, "active", "Destination changed since it was last read", now, nil); err != nil {
+			return report, err
+		}
+		report.stale = []inventory.PlaybackGroupKey{{PersonID: winner.PersonID, CanonicalID: winner.CanonicalID}}
+		return report, nil
+	case destinationAlreadyThere:
+		if err := run.service.repository.SavePropagation(ctx, key, winner, destination.ID, "succeeded", "", now, nil); err != nil {
+			return report, err
+		}
+		run.service.clearWritePause(destination.ID)
+		run.recordConfirmation(ctx, outbound(now), before, key)
+		return report, nil
+	}
+
 	err = run.providerRequest(ctx, access.connection.ID, false, func() error {
 		return run.service.connections.WritePlaybackState(ctx, destination.RemoteAccountID, providers.StateWriteRequest{
 			Endpoint: access.endpoint, AccountRemoteID: access.account.RemoteID, RemoteItemID: destination.RemoteID,
@@ -226,49 +295,179 @@ func (run *propagationRun) propagateDestination(ctx context.Context, winner Obse
 	if errors.Is(err, connections.ErrAccountSendOnly) {
 		return report, nil
 	}
-	appliedAt := run.service.now().UTC()
 	if err != nil {
-		if saveErr := run.service.repository.SavePropagation(ctx, key, winner, destination.ID, "failed", err.Error(), appliedAt, nil); saveErr != nil {
-			return report, saveErr
+		return fail(err, nil)
+	}
+	written := outbound(run.service.now().UTC())
+	after, err := run.checkAfterWrite(ctx, access, destination.RemoteID, before, winner.Playback, verdict == destinationUnchecked)
+	if err != nil {
+		if unapplied := (unappliedWriteError{}); errors.As(err, &unapplied) {
+			attempts, wait := run.service.noteUnappliedWrite(destination.ID)
+			logger := logging.FromContext(ctx, run.service.logger)
+			logger.Warn().
+				Str("connection_id", access.connection.ID).Str("provider", string(access.connection.Kind)).
+				Str("written", describePlayback(unapplied.written)).Str("reported", describePlayback(unapplied.reported)).
+				Int("unapplied_in_a_row", attempts).Str("next_attempt_after", wait.String()).
+				Msg("server accepted a change without applying it")
 		}
-		return propagationFailure(destination, err), nil
+		// The request was sent, so the outbound record is kept: if the server
+		// applies it late, the next read recognizes it as this write's echo.
+		return fail(err, &written)
 	}
-	outboundFingerprint := id.Derive("outbound-observation", key)
-	outbound := Observation{
-		ID: id.Derive("observation", outboundFingerprint), PersonID: winner.PersonID, CanonicalID: winner.CanonicalID,
-		AccountItemID: destination.ID, RemoteAccountID: destination.RemoteAccountID, ProviderKind: destination.ProviderKind,
-		EventKind: "outbound", Playback: winner.Playback, ObservedAt: appliedAt, ActionAt: appliedAt,
-		TimeQuality: "outbound", ExplicitAction: false, Provenance: "propagated from observation " + winner.ID,
-		Fingerprint: outboundFingerprint,
-	}
-	if err := run.service.repository.SavePropagation(ctx, key, winner, destination.ID, "succeeded", "", appliedAt, &outbound); err != nil {
+	run.service.clearWritePause(destination.ID)
+	if err := run.service.repository.SavePropagation(ctx, key, winner, destination.ID, "succeeded", "", written.ObservedAt, &written); err != nil {
 		return report, err
 	}
-	run.confirmWrite(ctx, access, outbound, destination.RemoteID, key)
+	if verdict != destinationUnchecked {
+		run.recordConfirmation(ctx, written, after, key)
+	}
 	report.Writes = 1
 	return report, nil
 }
 
-// confirmWrite reads a destination back after a write, so the stored playback
-// matches the server without waiting for a poll. When the server holds the
-// written state, an observation records it as the account's current state.
-// A later change on that account, including a change back, is then seen as a
-// new action. A failed read or a different state is left to the next scan.
-func (run *propagationRun) confirmWrite(ctx context.Context, access propagationAccess, outbound Observation, remoteItemID, key string) {
-	logger := logging.FromContext(ctx, run.service.logger)
-	refreshed, err := run.service.inventory.RefreshPlayback(ctx, inventory.PlaybackRefreshRequest{
-		ConnectionID: access.connection.ID, AccountRemoteID: access.account.RemoteID, RemoteItemID: remoteItemID,
-	})
-	if err != nil || !refreshed.Updated {
-		logger.Debug().Err(err).Str("reason", refreshed.Reason).Str("connection_id", access.connection.ID).Msg("written playback could not be read back")
-		return
+// destinationVerdict is what the read before a write found.
+type destinationVerdict int
+
+const (
+	// destinationAsExpected: the destination holds the state the decision assumed.
+	destinationAsExpected destinationVerdict = iota
+	// destinationAlreadyThere: it already holds the state to be written.
+	destinationAlreadyThere
+	// destinationChanged: it holds a state that was not taken into account.
+	destinationChanged
+	// destinationUnreadable: it could not be read; the write is not attempted.
+	destinationUnreadable
+	// destinationUnchecked: the provider cannot read single items.
+	destinationUnchecked
+)
+
+// checkBeforeWrite reads the destination and compares it with the state the
+// caller last knew and with the state it wants to write.
+func (run *propagationRun) checkBeforeWrite(ctx context.Context, access propagationAccess, remoteItemID string, known, wanted providers.Playback) (providers.Playback, destinationVerdict, error) {
+	current, found, err := run.service.inventory.ReadBackPlayback(ctx, access.connection, access.account, access.endpoint, remoteItemID)
+	switch {
+	case errors.Is(err, inventory.ErrPlaybackReadUnsupported):
+		return providers.Playback{}, destinationUnchecked, nil
+	case err != nil:
+		return providers.Playback{}, destinationUnreadable, fmt.Errorf("read the destination before writing: %w", err)
+	case !found:
+		return providers.Playback{}, destinationUnreadable, errors.New("the destination item is no longer available")
+	case playbackEqual(current, wanted):
+		return current, destinationAlreadyThere, nil
+	case !playbackEqual(current, known):
+		return current, destinationChanged, nil
 	}
-	if !playbackEqual(refreshed.Playback, outbound.Playback) {
-		logger.Warn().Str("connection_id", access.connection.ID).Str("provider", string(access.connection.Kind)).
-			Str("written", string(outbound.Playback.Status)).Str("read", string(refreshed.Playback.Status)).
-			Msg("server reports a different playback state than the one written")
-		return
+	return current, destinationAsExpected, nil
+}
+
+// checkAfterWrite reads the destination back and reports an error unless it
+// holds the written state. before is the state read before the write.
+func (run *propagationRun) checkAfterWrite(ctx context.Context, access propagationAccess, remoteItemID string, before, written providers.Playback, unchecked bool) (providers.Playback, error) {
+	if unchecked {
+		return written, nil
 	}
+	current, found, err := run.service.inventory.ReadBackPlayback(ctx, access.connection, access.account, access.endpoint, remoteItemID)
+	switch {
+	case err != nil:
+		return providers.Playback{}, fmt.Errorf("the change was sent but could not be confirmed: %w", err)
+	case !found:
+		return providers.Playback{}, errors.New("the change was sent but the item could not be read back")
+	case !playbackEqual(current, written):
+		return current, unappliedWriteError{written: written, reported: current, unchanged: playbackEqual(current, before)}
+	}
+	return current, nil
+}
+
+// unappliedWriteError means that a server accepted a change and holds another
+// state afterwards: the one it had before, or one of its own making, such as
+// "watched" for a position near the end.
+type unappliedWriteError struct {
+	written, reported providers.Playback
+	unchanged         bool
+}
+
+func (err unappliedWriteError) Error() string {
+	if err.unchanged {
+		return fmt.Sprintf("the server accepted the change to %s but still reports %s", describePlayback(err.written), describePlayback(err.reported))
+	}
+	return fmt.Sprintf("the server accepted the change to %s but reports %s instead", describePlayback(err.written), describePlayback(err.reported))
+}
+
+// unappliedWriteDelays is the pause before the next change is sent to a
+// destination, after each change in a row that its server accepted without
+// applying. The first repeat follows with the next run, which repairs a single
+// dropped request. A server that never takes a state, whatever its reason,
+// would otherwise be written to with every run, and every one of those runs
+// would be degraded and followed by a full check.
+var unappliedWriteDelays = []time.Duration{0, 10 * time.Minute, time.Hour, 6 * time.Hour, 24 * time.Hour}
+
+// writePauseLimit bounds the destinations whose unapplied writes are counted.
+const writePauseLimit = 1024
+
+// writePause counts the changes in a row that a destination's server accepted
+// without applying, and holds the time before which no further one is sent.
+type writePause struct {
+	attempts int
+	until    time.Time
+}
+
+// writePaused reports whether changes to a destination wait for a pause to end.
+func (service *Service) writePaused(destinationID string) bool {
+	service.pauseMu.Lock()
+	defer service.pauseMu.Unlock()
+	pause, known := service.pauses[destinationID]
+	return known && service.now().Before(pause.until)
+}
+
+// noteUnappliedWrite counts a change that the destination's server accepted
+// without applying, and returns the count and the pause that follows.
+func (service *Service) noteUnappliedWrite(destinationID string) (int, time.Duration) {
+	now := service.now()
+	service.pauseMu.Lock()
+	defer service.pauseMu.Unlock()
+	if service.pauses == nil {
+		service.pauses = make(map[string]writePause)
+	}
+	pause, known := service.pauses[destinationID]
+	longest := unappliedWriteDelays[len(unappliedWriteDelays)-1]
+	if known && now.Sub(pause.until) > longest {
+		// Too long ago to count as the same streak.
+		pause = writePause{}
+	}
+	if !known && len(service.pauses) >= writePauseLimit {
+		oldest := ""
+		for id, entry := range service.pauses {
+			if oldest == "" || entry.until.Before(service.pauses[oldest].until) {
+				oldest = id
+			}
+		}
+		delete(service.pauses, oldest)
+	}
+	pause.attempts++
+	wait := unappliedWriteDelays[min(pause.attempts-1, len(unappliedWriteDelays)-1)]
+	pause.until = now.Add(wait)
+	service.pauses[destinationID] = pause
+	return pause.attempts, wait
+}
+
+// clearWritePause ends the streak of a destination that holds a written state.
+func (service *Service) clearWritePause(destinationID string) {
+	service.pauseMu.Lock()
+	defer service.pauseMu.Unlock()
+	delete(service.pauses, destinationID)
+}
+
+func describePlayback(playback providers.Playback) string {
+	if playback.Status == providers.PlaybackInProgress {
+		return fmt.Sprintf("in progress at %s", (time.Duration(playback.PositionMS) * time.Millisecond).Round(time.Second))
+	}
+	return string(playback.Status)
+}
+
+// recordConfirmation records the state read back after a write as the
+// account's current state. A later change on that account, including a change
+// back, is then seen as a new action even when no poll ran in between.
+func (run *propagationRun) recordConfirmation(ctx context.Context, outbound Observation, confirmed providers.Playback, key string) {
 	// The confirmation must be newer than the outbound record it follows.
 	confirmedAt := run.service.now().UTC()
 	if !confirmedAt.After(outbound.ObservedAt) {
@@ -278,10 +477,11 @@ func (run *propagationRun) confirmWrite(ctx context.Context, access propagationA
 	confirmation := Observation{
 		ID: id.Derive("observation", fingerprint), PersonID: outbound.PersonID, CanonicalID: outbound.CanonicalID,
 		AccountItemID: outbound.AccountItemID, RemoteAccountID: outbound.RemoteAccountID, ProviderKind: outbound.ProviderKind,
-		EventKind: "observed", Playback: refreshed.Playback, ObservedAt: confirmedAt, ActionAt: confirmedAt,
+		EventKind: "observed", Playback: confirmed, ObservedAt: confirmedAt, ActionAt: confirmedAt,
 		TimeQuality: "observed", ExplicitAction: false, Provenance: "confirmed outbound write", Fingerprint: fingerprint,
 	}
 	if _, err := run.service.repository.RecordObservation(ctx, confirmation); err != nil {
+		logger := logging.FromContext(ctx, run.service.logger)
 		logger.Warn().Err(err).Msg("record confirmed outbound write")
 	}
 }

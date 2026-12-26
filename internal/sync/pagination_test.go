@@ -17,7 +17,37 @@ import (
 	"github.com/rs/zerolog"
 )
 
-type largeSyncAdapter struct{ syncFixtureAdapter }
+// largeSyncAdapter serves 1001 movies per server. Every movie starts in the
+// server's state and keeps its own state once it is written.
+type largeSyncAdapter struct {
+	syncFixtureAdapter
+	written map[string]providers.Playback
+}
+
+func (adapter *largeSyncAdapter) ReadPlayback(_ context.Context, request providers.PlaybackReadRequest) (providers.Playback, bool, error) {
+	adapter.mu.Lock()
+	defer adapter.mu.Unlock()
+	if playback, ok := adapter.written[request.Endpoint.BaseURL+" "+request.RemoteItemID]; ok {
+		return playback, true, nil
+	}
+	return adapter.states[request.Endpoint.BaseURL], true, nil
+}
+
+func (adapter *largeSyncAdapter) WritePlaybackState(_ context.Context, request providers.StateWriteRequest) error {
+	adapter.writes.Add(1)
+	adapter.remember(request)
+	return nil
+}
+
+// remember makes later reads of the item return the written state.
+func (adapter *largeSyncAdapter) remember(request providers.StateWriteRequest) {
+	adapter.mu.Lock()
+	defer adapter.mu.Unlock()
+	if adapter.written == nil {
+		adapter.written = make(map[string]providers.Playback)
+	}
+	adapter.written[request.Endpoint.BaseURL+" "+request.RemoteItemID] = request.Playback
+}
 
 type previewInventoryRepository struct {
 	*storage.Store
@@ -57,10 +87,10 @@ func TestApplyIncludesMutationsOutsidePreviewPage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("secrets.LoadOrCreate(): %v", err)
 	}
-	adapter := &largeSyncAdapter{states: map[string]providers.Playback{
+	adapter := &largeSyncAdapter{syncFixtureAdapter: syncFixtureAdapter{states: map[string]providers.Playback{
 		"http://baseline.test":    {Status: providers.PlaybackWatched},
 		"http://destination.test": {Status: providers.PlaybackUnwatched},
-	}, active: map[string]bool{}}
+	}, active: map[string]bool{}}}
 	registry := providers.NewTestRegistry(map[providers.Kind]providers.Adapter{providers.Jellyfin: adapter})
 	connectionService := connections.NewService(store, registry, secretManager)
 	peopleService := people.NewService(store)

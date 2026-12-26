@@ -37,6 +37,17 @@ type householdState struct {
 }
 
 type householdServer struct {
+	// dropNextWatched makes the server answer the next "mark watched" request
+	// with success without applying it. dropWatched does so for every such
+	// request while it is set, dropNextUnwatched for the next "mark unwatched".
+	dropNextWatched, dropWatched, dropNextUnwatched atomic.Bool
+	// failReadAfterWrite makes the first read of an item after the next write
+	// fail once, as if the server were briefly unavailable.
+	failReadAfterWrite, failNextItemRead atomic.Bool
+	// finishLate makes Plex turn a position in the last tenth of an item into
+	// "watched", like a server that applies a "played" threshold to it.
+	finishLate atomic.Bool
+
 	size                householdSize
 	embyDates           bool
 	movieLibs, showLibs int
@@ -363,7 +374,12 @@ func (server *householdServer) servePlex(writer http.ResponseWriter, request *ht
 	case path == "/:/timeline/":
 		server.writes.Add(1)
 		position, _ := strconv.ParseInt(query.Get("time"), 10, 64)
-		server.set(account, fromPlexRatingKey(query.Get("ratingKey")), householdState{positionMS: position, lastPlayed: time.Now().Unix()})
+		key := fromPlexRatingKey(query.Get("ratingKey"))
+		state := householdState{positionMS: position, lastPlayed: time.Now().Unix()}
+		if server.finishLate.Load() && position*10 >= householdDuration(key)*9 {
+			state = householdState{watched: true, lastPlayed: state.lastPlayed}
+		}
+		server.set(account, key, state)
 	default:
 		http.NotFound(writer, request)
 	}
@@ -371,10 +387,12 @@ func (server *householdServer) servePlex(writer http.ResponseWriter, request *ht
 
 // ---- Jellyfin / Emby ----
 
-func (server *householdServer) mediaBrowserEntry(account int, key string, full bool) map[string]any {
+// mediaBrowserEntry is one item of a list or a single item. dated says whether
+// the user data carries the last play date.
+func (server *householdServer) mediaBrowserEntry(account int, key string, full, dated bool) map[string]any {
 	value := server.get(account, key)
 	userData := map[string]any{"Played": value.watched, "PlaybackPositionTicks": value.positionMS * 10_000}
-	if value.lastPlayed > 0 {
+	if value.lastPlayed > 0 && dated {
 		userData["LastPlayedDate"] = time.Unix(value.lastPlayed, 0).UTC().Format(time.RFC3339)
 	}
 	entry := map[string]any{"Id": key, "RunTimeTicks": householdDuration(key) * 10_000, "UserData": userData}
@@ -455,7 +473,9 @@ func (server *householdServer) serveMediaBrowser(writer http.ResponseWriter, req
 				keys = visible
 			}
 			keys = server.filtered(account, keys, filter, query.Get("SortBy") == "DatePlayed")
-			full := query.Get("Fields") != ""
+			full := strings.Contains(query.Get("Fields"), "Path")
+			// Emby leaves the play date out of a list unless it is asked for.
+			dated := !server.embyDates || strings.Contains(query.Get("Fields"), "UserDataLastPlayedDate")
 			items := make([]any, 0, len(keys))
 			if strings.Contains(query.Get("IncludeItemTypes"), "Series") {
 				for show := range server.size.shows {
@@ -475,27 +495,36 @@ func (server *householdServer) serveMediaBrowser(writer http.ResponseWriter, req
 			page := make([]any, 0, end-start)
 			for _, value := range items[start:end] {
 				if key, ok := value.(string); ok {
-					page = append(page, server.mediaBrowserEntry(account, key, full))
+					page = append(page, server.mediaBrowserEntry(account, key, full, dated))
 				} else {
 					page = append(page, value)
 				}
 			}
 			server.send(writer, map[string]any{"Items": page, "TotalRecordCount": total})
 		case len(parts) == 3 && parts[1] == "Items":
+			if server.failNextItemRead.Swap(false) {
+				writer.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			index, err := strconv.Atoi(parts[2][1:])
 			if err != nil || (parts[2][0] == 'm' && index >= server.size.movies) || (parts[2][0] == 'e' && index >= server.size.episodes()) {
 				http.NotFound(writer, request)
 				return
 			}
-			server.send(writer, server.mediaBrowserEntry(account, parts[2], false))
+			server.send(writer, server.mediaBrowserEntry(account, parts[2], false, true))
 		case len(parts) >= 3 && (parts[1] == "PlayedItems" || (len(parts) == 4 && parts[3] == "UserData")) && server.hidden[account][server.libraryOf(parts[2])]:
 			// A user cannot change user data in a library that is hidden from them.
 			server.refused.Add(1)
 			http.NotFound(writer, request)
 		case len(parts) == 3 && parts[1] == "PlayedItems":
 			server.writes.Add(1)
+			if server.failReadAfterWrite.Swap(false) {
+				server.failNextItemRead.Store(true)
+			}
 			if request.Method == http.MethodDelete {
-				server.set(account, parts[2], householdState{})
+				if !server.dropNextUnwatched.Swap(false) {
+					server.set(account, parts[2], householdState{})
+				}
 			} else {
 				played := time.Now().Unix()
 				if raw := query.Get("DatePlayed"); raw != "" {
@@ -512,7 +541,9 @@ func (server *householdServer) serveMediaBrowser(writer http.ResponseWriter, req
 					}
 					played = parsed.Unix()
 				}
-				server.set(account, parts[2], householdState{watched: true, lastPlayed: played})
+				if !server.dropNextWatched.Swap(false) && !server.dropWatched.Load() {
+					server.set(account, parts[2], householdState{watched: true, lastPlayed: played})
+				}
 			}
 			server.send(writer, map[string]any{})
 		case len(parts) == 4 && parts[3] == "UserData":

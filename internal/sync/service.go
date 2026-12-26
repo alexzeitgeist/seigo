@@ -49,6 +49,9 @@ type Repository interface {
 	ResolvePlaybackConflict(context.Context, string, string, time.Time) error
 	PropagationState(context.Context, string) (string, error)
 	SavePropagation(context.Context, string, Observation, string, string, string, time.Time, *Observation) error
+	SettleSupersededPropagations(context.Context, string, string, string) error
+	UnfinishedPropagations(context.Context, string, string) ([]UnfinishedPropagation, error)
+	SettlePropagations(context.Context, []string, time.Time) error
 	OpenPlaybackConflictCount(context.Context) (int, error)
 }
 
@@ -65,6 +68,14 @@ type Service struct {
 	// fallbacks records when a webhook that could not be applied last caused a
 	// full reconciliation, keyed by the account or item it named.
 	fallbacks map[string]time.Time
+	eventMu   stdsync.Mutex
+	// events holds playback events for items that had no matched group yet.
+	events  map[string]rememberedEvent
+	pauseMu stdsync.Mutex
+	// pauses holds, per destination item, how often in a row its server
+	// accepted a change without applying it, and the time before which no
+	// further change is sent to it.
+	pauses map[string]writePause
 }
 
 // PreviewStrategy selects how an initial sync chooses the state to write.
@@ -383,11 +394,17 @@ type mutationApplyResult struct {
 	err    error
 }
 
+// applyMutation writes one planned change, framed by the same two reads as a
+// propagated change: the destination must still hold the state the preview
+// showed, and after the write it must hold the planned state. A plan is only
+// applied completely when every change was confirmed by its server.
 func (run *propagationRun) applyMutation(ctx context.Context, plan Plan, mutation Mutation) mutationApplyResult {
 	access, err := run.inventoryAccess(ctx, mutation.Destination.RemoteAccountID)
 	if err == nil && access.account.SyncDirection == connections.SendOnly {
 		err = connections.ErrAccountSendOnly
 	}
+	var confirmed providers.Playback
+	verdict := destinationUnchecked
 	if err == nil {
 		var sessions []providers.ActiveSession
 		sessions, err = run.activeSessions(ctx, access.connection.ID, access.connection.Kind)
@@ -395,14 +412,24 @@ func (run *propagationRun) applyMutation(ctx context.Context, plan Plan, mutatio
 			err = fmt.Errorf("read active %s sessions: %w", access.connection.Kind, err)
 		} else if activeSessionMatches(access.connection.Kind, sessions, access.account, mutation.Destination.RemoteID) {
 			err = errors.New("destination item is in an active session")
-		} else {
-			err = run.providerRequest(ctx, access.connection.ID, false, func() error {
-				return run.service.connections.WritePlaybackState(ctx, mutation.Destination.RemoteAccountID, providers.StateWriteRequest{
-					Endpoint: access.endpoint, AccountRemoteID: access.account.RemoteID,
-					RemoteItemID:   mutation.Destination.RemoteID,
-					PreviousStatus: mutation.From.Status, Playback: mutation.To,
-				})
+		}
+	}
+	if err == nil {
+		confirmed, verdict, err = run.checkBeforeWrite(ctx, access, mutation.Destination.RemoteID, mutation.From, mutation.To)
+		if verdict == destinationChanged {
+			err = fmt.Errorf("the item is now %s on the server, not %s as in the preview; create a new preview", describePlayback(confirmed), describePlayback(mutation.From))
+		}
+	}
+	if err == nil && verdict != destinationAlreadyThere {
+		err = run.providerRequest(ctx, access.connection.ID, false, func() error {
+			return run.service.connections.WritePlaybackState(ctx, mutation.Destination.RemoteAccountID, providers.StateWriteRequest{
+				Endpoint: access.endpoint, AccountRemoteID: access.account.RemoteID,
+				RemoteItemID:   mutation.Destination.RemoteID,
+				PreviousStatus: mutation.From.Status, Playback: mutation.To,
 			})
+		})
+		if err == nil {
+			confirmed, err = run.checkAfterWrite(ctx, access, mutation.Destination.RemoteID, confirmed, mutation.To, verdict == destinationUnchecked)
 		}
 	}
 	appliedAt := run.service.now().UTC()
@@ -412,8 +439,8 @@ func (run *propagationRun) applyMutation(ctx context.Context, plan Plan, mutatio
 	}
 	observation := outboundMutation(plan, mutation, appliedAt)
 	err = run.service.repository.SetMutationResult(ctx, mutation.ID, MutationSucceeded, "", appliedAt, &observation)
-	if err == nil {
-		run.confirmWrite(ctx, access, observation, mutation.Destination.RemoteID, mutation.IdempotencyKey)
+	if err == nil && verdict != destinationUnchecked {
+		run.recordConfirmation(ctx, observation, confirmed, mutation.IdempotencyKey)
 	}
 	return mutationApplyResult{err: err}
 }

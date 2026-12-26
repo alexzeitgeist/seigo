@@ -334,6 +334,85 @@ func (store *Store) SavePropagation(ctx context.Context, key string, source sync
 	return nil
 }
 
+// SettleSupersededPropagations forgets the unfinished writes of one media
+// group that came from an observation other than its current winner. Such a
+// write will never be retried, and while its record stays "failed" or
+// "active" the group would be looked at again in every run.
+func (store *Store) SettleSupersededPropagations(ctx context.Context, personID, canonicalID, winnerObservationID string) error {
+	sources, sourceArgs, err := store.builder.Select("id").From("playback_observations").
+		Where(sq.Eq{"person_id": personID, "canonical_id": canonicalID}).
+		// The outer statement must number the nested query's PostgreSQL parameters.
+		PlaceholderFormat(sq.Question).ToSql()
+	if err != nil {
+		return fmt.Errorf("build superseded propagation sources: %w", err)
+	}
+	query, args, err := store.builder.Delete("propagation_writes").
+		Where(sq.Eq{"state": []string{"failed", "active"}}).
+		Where(sq.NotEq{"source_observation_id": winnerObservationID}).
+		Where(sq.Expr("source_observation_id IN ("+sources+")", sourceArgs...)).ToSql()
+	if err != nil {
+		return fmt.Errorf("build superseded propagation cleanup: %w", err)
+	}
+	if _, err := store.db.ExecContext(ctx, query, args...); err != nil {
+		return fmt.Errorf("delete superseded propagations: %w", err)
+	}
+	return nil
+}
+
+// UnfinishedPropagations lists the writes of one media group that failed or
+// were deferred, with the state each one was meant to bring.
+func (store *Store) UnfinishedPropagations(ctx context.Context, personID, canonicalID string) ([]syncdomain.UnfinishedPropagation, error) {
+	query, args, err := store.builder.Select(
+		"propagation_writes.idempotency_key", "propagation_writes.destination_account_item_id",
+		"playback_observations.playback_status", "playback_observations.position_ms",
+	).From("propagation_writes").
+		Join("playback_observations ON playback_observations.id = propagation_writes.source_observation_id").
+		Where(sq.Eq{
+			"propagation_writes.state":           []string{"failed", "active"},
+			"playback_observations.person_id":    personID,
+			"playback_observations.canonical_id": canonicalID,
+		}).ToSql()
+	if err != nil {
+		return nil, fmt.Errorf("build unfinished propagations query: %w", err)
+	}
+	rows, err := store.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query unfinished propagations: %w", err)
+	}
+	defer rows.Close()
+	result := make([]syncdomain.UnfinishedPropagation, 0)
+	for rows.Next() {
+		var unfinished syncdomain.UnfinishedPropagation
+		var status string
+		if err := rows.Scan(&unfinished.Key, &unfinished.DestinationID, &status, &unfinished.Wanted.PositionMS); err != nil {
+			return nil, fmt.Errorf("scan unfinished propagation: %w", err)
+		}
+		unfinished.Wanted.Status = providers.PlaybackStatus(status)
+		result = append(result, unfinished)
+	}
+	return result, rows.Err()
+}
+
+// SettlePropagations marks unfinished writes as done. The caller has read
+// their destinations and found that they hold the state the writes were
+// meant to bring.
+func (store *Store) SettlePropagations(ctx context.Context, keys []string, at time.Time) error {
+	unique := uniqueStrings(keys)
+	for start := 0; start < len(unique); start += 500 {
+		end := min(start+500, len(unique))
+		query, args, err := store.builder.Update("propagation_writes").
+			Set("state", "succeeded").Set("error_message", "").Set("attempted_at_unix", at.Unix()).
+			Where(sq.Eq{"state": []string{"failed", "active"}, "idempotency_key": unique[start:end]}).ToSql()
+		if err != nil {
+			return fmt.Errorf("build propagation settlement: %w", err)
+		}
+		if _, err := store.db.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("settle propagations: %w", err)
+		}
+	}
+	return nil
+}
+
 func (store *Store) listPlaybackConflicts(ctx context.Context, where sq.Sqlizer, limit uint64) ([]syncdomain.Conflict, error) {
 	queryBuilder := store.builder.Select(
 		"playback_conflicts.id", "playback_conflicts.person_id", "playback_conflicts.canonical_id",

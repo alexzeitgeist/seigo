@@ -155,7 +155,7 @@ func TestActivityRetainsRunContextAndExplainsOutcome(t *testing.T) {
 		}
 		event := page.Items[0]
 		data, _ := json.Marshal(event)
-		for _, want := range []string{"Webhook check completed", "Playback stopped", "Plex", "Alex", "4 account items", "not in the account's scanned library", "active destination", "deferred"} {
+		for _, want := range []string{"Webhook check completed", "Playback stopped", "Plex", "Alex", "4 account items", "not in the account's scanned library", "1 destination deferred", "Destinations deferred"} {
 			if !strings.Contains(string(data), want) {
 				t.Fatalf("missing %q: %s", want, data)
 			}

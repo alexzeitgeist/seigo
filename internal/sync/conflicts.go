@@ -150,10 +150,18 @@ func (service *Service) ResolveConflict(ctx context.Context, conflictID, observa
 	if err := service.repository.SavePlaybackProjection(ctx, selected, now); err != nil {
 		return ReconcileReport{}, err
 	}
+	// The decision replaces whatever either side still had outstanding.
+	if err := service.repository.SettleSupersededPropagations(ctx, selected.PersonID, selected.CanonicalID, selected.ID); err != nil {
+		return ReconcileReport{}, err
+	}
 	report, err := service.propagate(ctx, selected, view)
 	if err != nil {
 		return report, err
 	}
+	// A destination that changed since it was last read was not overwritten.
+	// It has been read now, so a second attempt decides on current states.
+	report.Active += len(report.stale)
+	report.stale = nil
 	if report.Failed > 0 || report.Active > 0 {
 		return report, errors.New("some accounts could not receive the current state; retry the conflict resolution")
 	}
