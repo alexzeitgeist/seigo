@@ -49,7 +49,7 @@ schema as that revision.
 
 ```sh
 git fetch upstream
-git rebase upstream/main        # or merge
+git merge upstream/main         # or rebase, if no image in use was built from the commits a rebase replaces
 docker build --target test .    # the household and fixture tests guard the changes above
 ```
 
